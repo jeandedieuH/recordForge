@@ -27,7 +27,7 @@ pub(crate) fn add_camera_encoder_args(
     if !super::encoder::is_vaapi_encoder(encoder) {
         command.args([
             "-pix_fmt",
-            if encoder == "h264_mf" {
+            if super::ffmpeg::encoder_prefers_nv12(encoder) {
                 "nv12"
             } else {
                 "yuv420p"
@@ -49,16 +49,18 @@ pub(crate) fn add_camera_encoder_args(
 
     match encoder {
         "h264_nvenc" => {
-            // Quality VBR: `-cq` sets the quality floor while `-b:v`/`-maxrate`
-            // bound the average. `p4`/`hq` trade a little speed for detail —
-            // the camera pipe has no realtime deadline like the sidecar.
+            // Quality VBR with low-latency lookahead disabled: live DirectShow
+            // capture still has a realtime deadline and lookahead queues build
+            // latency without helping fixed-camera VBR.
             command.args([
                 "-preset",
-                "p4",
+                "p2",
                 "-tune",
-                "hq",
+                "ll",
                 "-rc",
                 "vbr",
+                "-rc-lookahead",
+                "0",
                 "-cq",
                 &plan.crf.to_string(),
                 "-b:v",
@@ -71,12 +73,21 @@ pub(crate) fn add_camera_encoder_args(
         }
         "h264_qsv" => {
             command.args([
-                "-preset", "medium", "-b:v", &target, "-maxrate", &maxrate, "-bufsize", &bufsize,
+                "-preset",
+                "veryfast",
+                "-look_ahead",
+                "0",
+                "-b:v",
+                &target,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
             ]);
         }
         "h264_amf" => {
             command.args([
-                "-quality", "quality", "-rc", "vbr_peak", "-b:v", &target, "-maxrate", &maxrate,
+                "-quality", "balanced", "-rc", "vbr_peak", "-b:v", &target, "-maxrate", &maxrate,
                 "-bufsize", &bufsize,
             ]);
         }
@@ -127,7 +138,7 @@ pub(crate) fn add_camera_encoder_args(
                 // a sidecar, so quality beats latency.
                 command.args([
                     "-x264-params",
-                    "no-scenecut=1:sync-lookahead=0:bframes=0",
+                    "no-scenecut=1:rc-lookahead=0:sync-lookahead=0:bframes=0",
                     "-crf",
                     &plan.crf.to_string(),
                     "-maxrate",
@@ -194,9 +205,10 @@ mod tests {
         assert_eq!(paired(&args, "-g"), Some("30"));
         assert!(paired(&args, "-threads").is_some());
         assert!(args.iter().any(|a| a.contains("no-scenecut=1")));
-        // Camera-primary must not carry the sidecar's realtime tuning.
+        // Camera-primary must not carry the sidecar's zerolatency tune, but
+        // disables rc-lookahead so live capture cannot build frame queues.
         assert!(!args.iter().any(|a| a == "zerolatency" || a == "-tune"));
-        assert!(!args.iter().any(|a| a.contains("rc-lookahead=0")));
+        assert!(args.iter().any(|a| a.contains("rc-lookahead=0")));
     }
 
     #[test]
@@ -232,26 +244,30 @@ mod tests {
     #[test]
     fn nvenc_uses_quality_vbr() {
         let args = args("h264_nvenc");
-        assert_eq!(paired(&args, "-preset"), Some("p4"));
-        assert_eq!(paired(&args, "-tune"), Some("hq"));
+        assert_eq!(paired(&args, "-pix_fmt"), Some("nv12"));
+        assert_eq!(paired(&args, "-preset"), Some("p2"));
+        assert_eq!(paired(&args, "-tune"), Some("ll"));
         assert_eq!(paired(&args, "-rc"), Some("vbr"));
+        assert_eq!(paired(&args, "-rc-lookahead"), Some("0"));
         assert_eq!(paired(&args, "-cq"), Some("21"));
         assert_eq!(paired(&args, "-b:v"), Some("6843k"));
         assert_eq!(paired(&args, "-maxrate"), Some("10264k"));
         assert_eq!(paired(&args, "-bufsize"), Some("10264k"));
-        assert!(!args.iter().any(|a| a == "ll"));
     }
 
     #[test]
     fn qsv_and_amf_use_vbr_with_caps() {
         let qsv = args("h264_qsv");
-        assert_eq!(paired(&qsv, "-preset"), Some("medium"));
+        assert_eq!(paired(&qsv, "-pix_fmt"), Some("nv12"));
+        assert_eq!(paired(&qsv, "-preset"), Some("veryfast"));
+        assert_eq!(paired(&qsv, "-look_ahead"), Some("0"));
         assert_eq!(paired(&qsv, "-b:v"), Some("6843k"));
         assert_eq!(paired(&qsv, "-maxrate"), Some("10264k"));
         assert_eq!(paired(&qsv, "-bufsize"), Some("10264k"));
 
         let amf = args("h264_amf");
-        assert_eq!(paired(&amf, "-quality"), Some("quality"));
+        assert_eq!(paired(&amf, "-pix_fmt"), Some("nv12"));
+        assert_eq!(paired(&amf, "-quality"), Some("balanced"));
         assert_eq!(paired(&amf, "-rc"), Some("vbr_peak"));
         assert_eq!(paired(&amf, "-maxrate"), Some("10264k"));
     }

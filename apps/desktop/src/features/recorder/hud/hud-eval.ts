@@ -132,6 +132,40 @@ export interface CaptureHealthInput {
   diagnostics: CaptureDiagnostics | null | undefined
 }
 
+function isDiagnosticsDegraded(diagnostics: CaptureDiagnostics): boolean {
+  const speed = diagnostics.progress?.speed
+  const outputFps = diagnostics.progress?.outputFps
+  const requestedFps = diagnostics.requestedFps
+  const slow = speed != null && speed < HEALTH_MIN_SPEED
+  const starved =
+    outputFps != null && requestedFps != null && outputFps < HEALTH_MIN_FPS_RATIO * requestedFps
+  return slow || starved
+}
+
+// Pick whichever active capture stream needs attention when both screen and
+// camera diagnostics are present: prefer a degraded stream, otherwise lower speed.
+export function selectWorstDiagnostics(
+  screen: CaptureDiagnostics | null | undefined,
+  camera: CaptureDiagnostics | null | undefined,
+): CaptureDiagnostics | null {
+  if (!screen && !camera) return null
+  if (!screen) return camera ?? null
+  if (!camera) return screen
+
+  const screenBad = isDiagnosticsDegraded(screen)
+  const cameraBad = isDiagnosticsDegraded(camera)
+  if (cameraBad !== screenBad) {
+    return cameraBad ? camera : screen
+  }
+
+  const screenSpeed = screen.progress?.speed
+  const cameraSpeed = camera.progress?.speed
+  if (screenSpeed != null && cameraSpeed != null && screenSpeed !== cameraSpeed) {
+    return screenSpeed < cameraSpeed ? screen : camera
+  }
+  return camera
+}
+
 export function evaluateCaptureHealth(
   prev: CaptureHealthState,
   input: CaptureHealthInput,

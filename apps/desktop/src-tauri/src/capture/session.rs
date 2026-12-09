@@ -83,6 +83,9 @@ struct ActiveSession {
     segment_index: u32,
     total_recorded_ms: u64,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    // Active-recording EcoQoS + sleep-prevention guard; held only while
+    // captures are live (cleared on pause, stop, or discard).
+    execution_guard: Option<crate::process::CaptureExecutionGuard>,
     // Media-work admission permit. Declared last so it drops after every
     // capture field above — workers are always stopped before the gate frees.
     resource_permit: Option<crate::state::CaptureWorkPermit>,
@@ -703,6 +706,7 @@ impl Recorder {
             segment_index: 0,
             total_recorded_ms: 0,
             started_at: None,
+            execution_guard: None,
             resource_permit: Some(resource_permit),
         });
 
@@ -793,6 +797,7 @@ impl Recorder {
         session.camera_plan = captures.camera_plan;
         session.camera_encoder = captures.camera_encoder;
         session.segment_startup_shift = captures.startup_shift;
+        session.execution_guard = Some(crate::process::CaptureExecutionGuard::acquire());
         // Keystroke sampler starts on the first segment only — a resume keeps
         // the running sampler (timestamps stay on the session clock). Camera
         // sessions never capture keystrokes.
@@ -1857,6 +1862,7 @@ impl Recorder {
                 }
                 // Every native worker above has been stopped; the dead
                 // session must not keep blocking queued media work.
+                session.execution_guard.take();
                 session.resource_permit.take();
                 return Err(error);
             }
@@ -1905,6 +1911,7 @@ impl Recorder {
                 track_timeline,
             );
         }
+        session.execution_guard.take();
 
         let total = session.total_recorded_ms + stats.duration_ms;
         session.total_recorded_ms = total;
@@ -1995,6 +2002,7 @@ impl Recorder {
         session.camera_plan = captures.camera_plan;
         session.camera_encoder = captures.camera_encoder;
         session.segment_startup_shift = captures.startup_shift;
+        session.execution_guard = Some(crate::process::CaptureExecutionGuard::acquire());
         {
             let mut manifest = session.manifest.lock().map_err(|_| {
                 crate::errors::InternalError::Capture("manifest mutex poisoned".into())
@@ -2053,6 +2061,7 @@ impl Recorder {
         if let Some(sampler) = session.keystroke_sampler.take() {
             sampler.stop();
         }
+        session.execution_guard.take();
 
         match std::fs::remove_dir_all(&work_dir) {
             Ok(()) => {
@@ -2165,6 +2174,7 @@ impl Recorder {
                     if let Ok(mut finalizing_guard) = self.finalizing.lock() {
                         *finalizing_guard = None;
                     }
+                    session.execution_guard.take();
                     return Err(error);
                 }
             };
@@ -2224,6 +2234,7 @@ impl Recorder {
         if let Some(sampler) = session.keystroke_sampler.take() {
             sampler.stop();
         }
+        session.execution_guard.take();
 
         session.total_recorded_ms += final_stats.duration_ms;
         let finalize_result = self.finalize_session(&mut session, final_stats, &progress);
@@ -3478,6 +3489,7 @@ mod tests {
             total_recorded_ms: 0,
             started_at: Some(chrono::Utc::now()),
             resource_permit: None,
+            execution_guard: None,
         }
     }
 

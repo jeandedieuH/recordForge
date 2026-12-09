@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -540,7 +541,7 @@ impl FfmpegCapture {
 
         self.join_readers();
         self.persist_diagnostics();
-        let mut stats = extract_final_stats(&self.manifest, status.code())?;
+        let mut stats = extract_final_stats(&self.manifest, &self.progress, status.code())?;
 
         let duration_ms = self.timeline_anchor.instant.elapsed().as_millis() as u64;
         stats.duration_ms = duration_ms;
@@ -652,7 +653,7 @@ impl Drop for FfmpegCapture {
 /// check in `run()` — and therefore how long the countdown overlay's GO state
 /// lingers before the capture is confirmed live.
 fn add_progress_reporting(command: &mut Command) {
-    command.args(["-nostats", "-stats_period", "0.2", "-progress", "pipe:2"]);
+    command.args(["-nostats", "-stats_period", "0.5", "-progress", "pipe:2"]);
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
@@ -665,7 +666,7 @@ fn build_screen_command(
     ddagrab_available: bool,
     external_video_input: Option<&PipeWireVideoInput>,
 ) -> (Command, &'static str) {
-    let mut command = crate::process::create_command(ffmpeg_path);
+    let mut command = crate::process::create_capture_command(ffmpeg_path);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -770,13 +771,22 @@ fn build_screen_command(
 /// `-rtbufsize` ceiling for a camera input delivering frames of `input_pixels`.
 ///
 /// DirectShow (and AVFoundation/v4l2 behind `-thread_queue_size`) buffers
-/// *input* frames, so the ceiling must be derived from the negotiated input
-/// mode — a 4K sensor scaled down to 720p still queues 4K frames. 32/64/256 MB
-/// is roughly 8-17 frames depending on the pixel format: enough jitter slack,
-/// without letting a slow encoder accumulate hundreds of MB and make the
-/// self-view visibly lag.
+/// *input* frames, so the ceiling must be derived from both the negotiated
+/// input mode and whether frames are uncompressed or compressed (MJPEG/H.264).
+/// Raw 4K frames need up to 256M for ~8-17 frames of jitter slack, whereas
+/// compressed MJPEG at 1080p (~80 KB/frame) would buffer 20-30 seconds inside
+/// `64M` — capping compressed tiers to 2M/4M/12M bounds backlog to ~1 second.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn camera_rtbufsize(input_pixels: u64) -> &'static str {
+fn camera_rtbufsize(input_pixels: u64, raw_frames: bool) -> &'static str {
+    if !raw_frames {
+        return if input_pixels <= 1280 * 720 {
+            "2M"
+        } else if input_pixels <= 1920 * 1080 {
+            "4M"
+        } else {
+            "12M"
+        };
+    }
     if input_pixels <= 1280 * 720 {
         "32M"
     } else if input_pixels <= 1920 * 1080 {
@@ -843,7 +853,7 @@ fn build_webcam_command(
     preview_fps: Option<i32>,
 ) -> (Command, &'static str) {
     let enable_preview = preview_fps.is_some();
-    let mut command = crate::process::create_command(ffmpeg_path);
+    let mut command = crate::process::create_capture_command(ffmpeg_path);
     command
         .stdin(Stdio::piped())
         .stdout(if enable_preview {
@@ -880,7 +890,7 @@ fn build_webcam_command(
             "-thread_queue_size",
             camera_queue_size(raw_frames),
             "-rtbufsize",
-            camera_rtbufsize(input_pixels),
+            camera_rtbufsize(input_pixels, raw_frames),
         ]);
         // Negotiated mode: pin the input to a size/rate/format the device
         // actually advertised. With no negotiated mode the device defaults are
@@ -960,14 +970,27 @@ fn build_webcam_command(
         _ => (1280, 720),
     };
 
-    let scale = format!(
-        "scale=w='min(iw,{max_cam_w})':h='min(ih,{max_cam_h})':force_original_aspect_ratio=decrease:force_divisible_by=2"
-    );
+    let needs_scale = !mode.is_some_and(|m| {
+        m.width <= max_cam_w.max(1) as u32
+            && m.height <= max_cam_h.max(1) as u32
+            && m.width % 2 == 0
+            && m.height % 2 == 0
+    });
+    let mut chain_parts: Vec<String> = Vec::new();
     // Windows only: normalize the file origin to zero BEFORE scale/split so
     // both recording and preview see the same rebased timestamps. The
     // original PTS is preserved for stats (`{ptsi}`) and for `-stats_enc_pre`.
     #[cfg(windows)]
-    let scale = format!("setpts=PTS-STARTPTS,{scale}");
+    chain_parts.push("setpts=PTS-STARTPTS".to_string());
+    if needs_scale {
+        chain_parts.push(format!(
+            "scale=w='min(iw,{max_cam_w})':h='min(ih,{max_cam_h})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        ));
+    }
+    if chain_parts.is_empty() {
+        chain_parts.push("null".to_string());
+    }
+    let scale = chain_parts.join(",");
     // VAAPI: upload only the recording branch. The self-view stays on the CPU
     // (MJPEG consumes system frames), so the upload sits after the split.
     let vaapi = super::encoder::is_vaapi_encoder(encoder);
@@ -1053,7 +1076,7 @@ fn build_camera_command(
     preview_fps: Option<i32>,
 ) -> (Command, &'static str) {
     let enable_preview = preview_fps.is_some();
-    let mut command = crate::process::create_command(ffmpeg_path);
+    let mut command = crate::process::create_capture_command(ffmpeg_path);
     command
         .stdin(Stdio::piped())
         .stdout(if camera_pipes_stdout(enable_preview) {
@@ -1074,13 +1097,22 @@ fn build_camera_command(
     // so size for at least 1080p raw rather than the (possibly smaller)
     // output budget.
     #[cfg(windows)]
-    let rtbufsize = camera_rtbufsize(plan.input.as_ref().map_or_else(
-        || {
-            let output = u64::from(plan.output_width) * u64::from(plan.output_height);
-            output.max(1920 * 1080)
-        },
-        |mode| u64::from(mode.width) * u64::from(mode.height),
-    ));
+    let rtbuf_raw = plan
+        .input
+        .as_ref()
+        .map(|mode| mode.pixel_format.is_some())
+        .unwrap_or(true);
+    #[cfg(windows)]
+    let rtbufsize = camera_rtbufsize(
+        plan.input.as_ref().map_or_else(
+            || {
+                let output = u64::from(plan.output_width) * u64::from(plan.output_height);
+                output.max(1920 * 1080)
+            },
+            |mode| u64::from(mode.width) * u64::from(mode.height),
+        ),
+        rtbuf_raw,
+    );
     let queue_size = camera_queue_size(
         plan.input
             .as_ref()
@@ -1779,7 +1811,7 @@ fn scale_threads_worth_trying(profile: &RecordingProfile) -> bool {
 ///
 /// VAAPI is excluded on purpose: its upload stage already produces NV12 hw
 /// frames. Software encoders keep yuv420p.
-fn encoder_prefers_nv12(encoder: &str) -> bool {
+pub(crate) fn encoder_prefers_nv12(encoder: &str) -> bool {
     matches!(
         encoder,
         "h264_nvenc"
@@ -1831,7 +1863,7 @@ pub(crate) fn add_video_encoder(
     let pix_fmt = if super::encoder::is_vaapi_encoder(encoder) {
         // VAAPI frames are created by the graph's upload stage.
         None
-    } else if encoder == "h264_mf" {
+    } else if encoder_prefers_nv12(encoder) {
         Some("nv12")
     } else {
         Some("yuv420p")
@@ -2023,6 +2055,7 @@ fn run(
     let mut child = command.spawn().map_err(|e| {
         crate::errors::InternalError::Capture(format!("failed to start ffmpeg: {e}"))
     })?;
+    crate::process::disable_process_eco_qos(child.id());
 
     let stdin = match child.stdin.take() {
         Some(stdin) => stdin,
@@ -2054,16 +2087,19 @@ fn run(
                 .name("ffmpeg-mjpeg-reader".into())
                 .spawn(move || {
                     use std::io::Read;
-                    let mut chunk = [0u8; 8192];
-                    let mut buffer = Vec::with_capacity(65536);
+                    let mut chunk = vec![0u8; 65536];
+                    let mut extractor =
+                        super::preview_server::JpegFrameExtractor::with_capacity(65536);
                     while let Ok(bytes_read) = stdout.read(&mut chunk) {
                         if bytes_read == 0 {
                             break;
                         }
-                        buffer.extend_from_slice(&chunk[..bytes_read]);
-                        let frames = super::preview_server::extract_jpeg_frames(&mut buffer);
-                        for frame in frames {
-                            broadcaster.broadcast(&frame);
+                        if !broadcaster.has_clients() {
+                            extractor.clear();
+                            continue;
+                        }
+                        for frame in extractor.push_and_extract(&chunk[..bytes_read]) {
+                            broadcaster.broadcast_arc(frame);
                         }
                     }
                 });
@@ -2091,7 +2127,8 @@ fn run(
     // Lines are also captured into `stderr_buffer` (capped) so that an early
     // FFmpeg exit can embed the real cause directly in the error returned to
     // the UI, rather than only in the terminal log.
-    let stderr_buffer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buffer: Arc<Mutex<VecDeque<String>>> =
+        Arc::new(Mutex::new(VecDeque::with_capacity(48)));
     let stderr_buffer_reader = Arc::clone(&stderr_buffer);
     let progress_state = Arc::new(Mutex::new(CaptureProgressState::new()));
     let progress_reader = Arc::clone(&progress_state);
@@ -2105,67 +2142,90 @@ fn run(
     let camera_timing_reader = Arc::clone(&camera_timing);
     let stderr_reader = thread::Builder::new().name("capture-progress".into()).spawn(move || {
         let reader = BufReader::new(stderr);
+        let mut timing_settled = false;
+        let mut last_manifest_update: Option<Instant> = None;
         for line in reader.lines().map_while(Result::ok) {
-            // Record the observation instant before any lock/progress work:
-            // packet lines correlate the graph clock to the spawn instant, so
-            // early scheduling latency must stay inside the measurement.
-            let observed_at = Instant::now();
             // Camera timing lines carry raw device names and clock values —
             // consume them here so they never reach the stderr buffer, the
-            // manifest, or the logs.
-            if observe_camera_timing
-                && camera_timing_reader
+            // manifest, or the logs. Once startup samples settle, skip them
+            // without taking a timestamp or acquiring any mutex.
+            if observe_camera_timing {
+                if timing_settled
+                    && super::camera_timing::CameraTimingState::is_timing_line(&line)
+                {
+                    continue;
+                }
+                // Record the observation instant before any lock/progress work:
+                // packet lines correlate the graph clock to the spawn instant, so
+                // early scheduling latency must stay inside the measurement.
+                let observed_at = Instant::now();
+                let consumed = camera_timing_reader
                     .lock()
                     .map(|mut state| {
-                        state.observe(
+                        let consumed = state.observe(
                             &line,
                             observed_at.saturating_duration_since(timeline_anchor.instant),
-                        )
+                        );
+                        if state.is_settled() {
+                            timing_settled = true;
+                        }
+                        consumed
                     })
-                    .unwrap_or(false)
-            {
-                continue;
+                    .unwrap_or(false);
+                if consumed {
+                    continue;
+                }
             }
             // Fold the line into the pending progress block. A `progress=`
             // terminator commits the whole block atomically so readers never
-            // observe a half-updated snapshot.
-            let completed = match progress_reader.lock() {
-                Ok(mut state) => {
-                    if state.pending.update(&line) {
-                        state.published = std::mem::take(&mut state.pending);
-                        state.updated_at = Some(Instant::now());
-                        Some(state.published.clone())
-                    } else {
-                        None
+            // observe a half-updated snapshot. Progress lines are excluded from
+            // the error heuristic and ring buffer so real errors are never evicted.
+            if super::metrics::CaptureProgress::is_progress_line(&line) {
+                let completed = match progress_reader.lock() {
+                    Ok(mut state) => {
+                        if state.pending.update(&line) {
+                            state.published = std::mem::take(&mut state.pending);
+                            state.updated_at = Some(Instant::now());
+                            Some(state.published.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+                if let Some(published) = completed {
+                    let should_sync_manifest = last_manifest_update
+                        .map(|at| at.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if should_sync_manifest {
+                        // The manifest stats mirror FFmpeg's own measured output
+                        // counters — frame/fps/speed of the first (recording) output.
+                        if let Some(manifest) = manifest_reader.as_ref() {
+                            if let Ok(mut m) = manifest.lock() {
+                                let stats = m.stats.get_or_insert(RecordingStats::default());
+                                stats.frames_processed = published
+                                    .output_frames
+                                    .map(|frames| frames.min(i64::MAX as u64) as i64);
+                                stats.fps = published.output_fps;
+                                stats.speed = published.speed;
+                                m.touch();
+                            }
+                        }
+                        last_manifest_update = Some(Instant::now());
                     }
                 }
-                Err(_) => None,
-            };
-            if let Some(published) = completed {
-                // The manifest stats mirror FFmpeg's own measured output
-                // counters — frame/fps/speed of the first (recording) output.
-                if let Some(manifest) = manifest_reader.as_ref() {
-                    if let Ok(mut m) = manifest.lock() {
-                        let stats = m.stats.get_or_insert(RecordingStats::default());
-                        stats.frames_processed = published
-                            .output_frames
-                            .map(|frames| frames.min(i64::MAX as u64) as i64);
-                        stats.fps = published.output_fps;
-                        stats.speed = published.speed;
-                        m.touch();
-                    }
-                }
+                continue;
             }
             if looks_like_ffmpeg_error(&line) {
                 tracing::debug!(target: "recordforge::ffmpeg", "ffmpeg reported a capture warning (details redacted)");
             }
-            // Keep the last ~48 lines so a startup failure's cause survives
-            // even after FFmpeg prints its banner/config preamble.
+            // Keep the last ~48 non-progress lines so a startup failure's cause
+            // survives even after FFmpeg prints its banner/config preamble.
             if let Ok(mut buf) = stderr_buffer_reader.lock() {
                 if buf.len() >= 48 {
-                    buf.remove(0);
+                    buf.pop_front();
                 }
-                buf.push(line);
+                buf.push_back(line);
             }
         }
         // stderr EOF means the process exited (or at minimum closed its
@@ -2230,7 +2290,7 @@ fn run(
                 capture.join_readers();
                 let captured = stderr_buffer
                     .lock()
-                    .map(|buf| buf.join("\n"))
+                    .map(|mut buf| buf.make_contiguous().join("\n"))
                     .unwrap_or_default();
                 let reason = if super::webcam::is_device_busy_error(&captured) {
                     "Camera is already in use by another application. Close it and retry."
@@ -2344,22 +2404,43 @@ fn looks_like_ffmpeg_error(line: &str) -> bool {
 
 fn extract_final_stats(
     manifest: &Option<Arc<Mutex<RecordingManifest>>>,
+    progress: &Arc<Mutex<CaptureProgressState>>,
     exit_code: Option<i32>,
 ) -> crate::errors::Result<RecordingStats> {
+    let latest_progress = progress.lock().ok().map(|state| state.published.clone());
     if let Some(manifest) = manifest.as_ref() {
         let mut m = manifest
             .lock()
             .map_err(|_| crate::errors::InternalError::Capture("manifest mutex poisoned".into()))?;
 
         let mut stats = m.stats.take().unwrap_or_default();
+        if let Some(published) = latest_progress {
+            if let Some(frames) = published.output_frames {
+                stats.frames_processed = Some(frames.min(i64::MAX as u64) as i64);
+            }
+            if published.output_fps.is_some() {
+                stats.fps = published.output_fps;
+            }
+            if published.speed.is_some() {
+                stats.speed = published.speed;
+            }
+        }
         stats.exit_code = exit_code;
         m.set_stats(stats.clone());
         Ok(stats)
     } else {
-        Ok(RecordingStats {
+        let mut stats = RecordingStats {
             exit_code,
             ..RecordingStats::default()
-        })
+        };
+        if let Some(published) = latest_progress {
+            stats.frames_processed = published
+                .output_frames
+                .map(|frames| frames.min(i64::MAX as u64) as i64);
+            stats.fps = published.output_fps;
+            stats.speed = published.speed;
+        }
+        Ok(stats)
     }
 }
 
@@ -3036,10 +3117,26 @@ mod tests {
             true,
         );
 
-        // A live broadcaster drains the MJPEG preview pipe so the capture is
-        // never blocked on stdout.
+        // A live broadcaster + connected preview client drains the MJPEG
+        // preview pipe so the capture is never blocked on stdout.
         let server = crate::capture::preview_server::WebcamPreviewServer::start()
             .expect("preview server starts");
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .expect("connect preview client");
+        std::io::Write::write_all(
+            &mut client,
+            b"GET /preview.mjpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .expect("send preview request");
+        let _client_drain = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut client, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(80));
         let mut capture = run(
             command,
             output.to_str().unwrap(),
@@ -3245,8 +3342,9 @@ mod tests {
             None,
         );
         let debug = format!("{command:?}");
-        // Compressed 1080p: bigger frame ceiling, still a shallow queue.
-        assert!(debug.contains("\"-rtbufsize\" \"64M\""));
+        // Compressed 1080p: bounded 4M ceiling keeps MJPEG backlog under ~1.5s,
+        // with a shallow packet queue.
+        assert!(debug.contains("\"-rtbufsize\" \"4M\""));
         assert!(debug.contains("\"-thread_queue_size\" \"16\""));
 
         // No negotiated mode: assume raw 720p (the sidecar ceiling).
@@ -3302,9 +3400,30 @@ mod tests {
             Some(5),
         );
         let debug = format!("{command:?}");
-        assert!(debug.contains("[0:v]setpts=PTS-STARTPTS,scale="));
+        // 1280x720 even mode already fits the 720p webcam budget → no scale.
+        assert!(debug.contains("[0:v]setpts=PTS-STARTPTS,split=2"));
+        assert!(!debug.contains("scale=w="));
         assert!(!debug.contains("hwupload"));
         assert!(!debug.contains("-vaapi_device"));
+
+        // Oversized mode still inserts the downscale filter.
+        let big = CameraMode {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            pixel_format: Some("nv12".into()),
+            codec: None,
+        };
+        let (command, _) = build_webcam_command(
+            "ffmpeg",
+            "USB Camera",
+            &profile,
+            "libx264",
+            "webcam.mp4",
+            Some(&big),
+            Some(5),
+        );
+        assert!(format!("{command:?}").contains("[0:v]setpts=PTS-STARTPTS,scale="));
     }
 
     #[test]
@@ -3904,11 +4023,15 @@ mod tests {
 
     #[test]
     fn camera_buffer_tiers_cover_the_advertised_modes() {
-        assert_eq!(camera_rtbufsize(640 * 480), "32M");
-        assert_eq!(camera_rtbufsize(1280 * 720), "32M");
-        assert_eq!(camera_rtbufsize(1920 * 1080), "64M");
-        assert_eq!(camera_rtbufsize(2560 * 1440), "256M");
-        assert_eq!(camera_rtbufsize(3840 * 2160), "256M");
+        assert_eq!(camera_rtbufsize(640 * 480, true), "32M");
+        assert_eq!(camera_rtbufsize(1280 * 720, true), "32M");
+        assert_eq!(camera_rtbufsize(1920 * 1080, true), "64M");
+        assert_eq!(camera_rtbufsize(2560 * 1440, true), "256M");
+        assert_eq!(camera_rtbufsize(3840 * 2160, true), "256M");
+        assert_eq!(camera_rtbufsize(640 * 480, false), "2M");
+        assert_eq!(camera_rtbufsize(1280 * 720, false), "2M");
+        assert_eq!(camera_rtbufsize(1920 * 1080, false), "4M");
+        assert_eq!(camera_rtbufsize(3840 * 2160, false), "12M");
         assert_eq!(camera_queue_size(true), "8");
         assert_eq!(camera_queue_size(false), "16");
     }
@@ -3952,7 +4075,11 @@ mod tests {
             build_camera_command("ffmpeg", "USB Camera", &plan, "h264_nvenc", "cam.mp4", None);
         let args = camera_args(&command);
         assert_eq!(paired_arg(&args, "-vcodec"), Some("mjpeg"));
-        assert_eq!(paired_arg(&args, "-tune"), Some("hq"));
+        assert_eq!(paired_arg(&args, "-pix_fmt"), Some("nv12"));
+        assert_eq!(paired_arg(&args, "-preset"), Some("p2"));
+        assert_eq!(paired_arg(&args, "-tune"), Some("ll"));
+        assert_eq!(paired_arg(&args, "-rc-lookahead"), Some("0"));
+        assert_eq!(paired_arg(&args, "-rtbufsize"), Some("4M"));
         assert_eq!(paired_arg(&args, "-maxrate"), Some("10264k"));
         assert_eq!(paired_arg(&args, "-bufsize"), Some("10264k"));
         // The sidecar's realtime tuning must never leak into camera-primary.

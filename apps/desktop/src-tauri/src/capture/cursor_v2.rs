@@ -37,6 +37,10 @@ const INDEX_STRIDE: usize = 1024;
 /// session-clock timestamp.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(8);
 
+/// Periodic checkpoint interval during live recording. Long enough to avoid
+/// stalling SSDs/AV scanners on every frame batch while bounding crash loss.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Default click effect window in milliseconds. Kept in V2 for consumer parity.
 const DEFAULT_CLICK_WINDOW_MS: u64 = 350;
 
@@ -869,39 +873,51 @@ impl IncrementalTelemetryWriter {
         })
     }
 
-    /// Append every event past `committed_count`, sync data, then bump the
-    /// header count — that final in-place write is the commit point.
+    /// Append every event past `committed_count`, optionally sync data, then
+    /// bump the header count — that final in-place write is the commit point.
     fn checkpoint(
         &mut self,
         events: &[CursorTelemetryEventV2],
         metadata: &CursorTelemetryMetadata,
+        durable: bool,
     ) -> Result<u64, String> {
         if (events.len() as u64) < self.committed_count {
             return Err("event log shrank below the committed count".into());
         }
-        self.file
-            .seek(SeekFrom::Start(self.offset))
-            .map_err(|e| format!("seek event file: {e}"))?;
-        for (i, event) in events
-            .iter()
-            .enumerate()
-            .skip(self.committed_count as usize)
-        {
-            if i % INDEX_STRIDE == 0 {
-                self.index.push(CursorEventIndexEntry {
-                    event_index: i as u64,
-                    t_ms: event.t_ms,
-                    file_offset: self.offset,
-                });
+        let pending_count = events.len().saturating_sub(self.committed_count as usize);
+        if pending_count > 0 {
+            self.file
+                .seek(SeekFrom::Start(self.offset))
+                .map_err(|e| format!("seek event file: {e}"))?;
+            let mut batch = Vec::with_capacity(pending_count * EVENT_RECORD_SIZE);
+            for (i, event) in events
+                .iter()
+                .enumerate()
+                .skip(self.committed_count as usize)
+            {
+                if i % INDEX_STRIDE == 0 {
+                    self.index.push(CursorEventIndexEntry {
+                        event_index: i as u64,
+                        t_ms: event.t_ms,
+                        file_offset: self.offset,
+                    });
+                }
+                write_event_record(&mut batch, event, &metadata.shapes)
+                    .map_err(|e| format!("write event record: {e}"))?;
+                self.offset += EVENT_RECORD_SIZE as u64;
             }
-            write_event_record(&mut self.file, event, &metadata.shapes)
-                .map_err(|e| format!("write event record: {e}"))?;
-            self.offset += EVENT_RECORD_SIZE as u64;
+            self.file
+                .write_all(&batch)
+                .map_err(|e| format!("write event batch: {e}"))?;
         }
         self.file
             .flush()
-            .and_then(|()| self.file.sync_data())
-            .map_err(|e| format!("sync event records: {e}"))?;
+            .map_err(|e| format!("flush event records: {e}"))?;
+        if durable {
+            self.file
+                .sync_data()
+                .map_err(|e| format!("sync event records: {e}"))?;
+        }
 
         // Commit: the count update is the last write, so readers either see
         // all of this checkpoint's records or none of them.
@@ -912,8 +928,12 @@ impl IncrementalTelemetryWriter {
         self.file
             .write_all(&count.to_le_bytes())
             .and_then(|()| self.file.flush())
-            .and_then(|()| self.file.sync_data())
             .map_err(|e| format!("commit event count: {e}"))?;
+        if durable {
+            self.file
+                .sync_data()
+                .map_err(|e| format!("sync event count: {e}"))?;
+        }
         self.committed_count = count;
         Ok(count)
     }
@@ -934,18 +954,23 @@ fn write_v2_metadata(work_dir: &Path, metadata: &CursorTelemetryMetadata) -> Res
 }
 
 /// Checkpoint helper for the capture loop: append new events, commit the
-/// header count, then publish the updated metadata JSON.
+/// header count, and publish updated metadata JSON when requested.
 fn checkpoint_v2_telemetry(
     writer: &mut IncrementalTelemetryWriter,
     work_dir: &Path,
     metadata: &CursorTelemetryMetadata,
     events: &[CursorTelemetryEventV2],
+    write_metadata: bool,
+    durable: bool,
 ) -> Result<(), String> {
-    let committed = writer.checkpoint(events, metadata)?;
-    let mut metadata = metadata.clone();
-    metadata.event_count = committed;
-    metadata.index = writer.index.clone();
-    write_v2_metadata(work_dir, &metadata)
+    let committed = writer.checkpoint(events, metadata, durable)?;
+    if write_metadata {
+        let mut metadata = metadata.clone();
+        metadata.event_count = committed;
+        metadata.index = writer.index.clone();
+        write_v2_metadata(work_dir, &metadata)?;
+    }
+    Ok(())
 }
 
 /// Read a V2 telemetry asset from disk.
@@ -1239,6 +1264,8 @@ impl CursorTrackerV2 {
             };
 
             let mut last_checkpoint = Instant::now();
+            let mut metadata_published = false;
+            let mut last_published_shapes_len = 0usize;
             // Schedule against a monotonic deadline instead of sleeping for a
             // fixed interval after each sample. This prevents capture work and
             // disk checkpoints from slowly lowering the effective polling rate.
@@ -1310,11 +1337,18 @@ impl CursorTrackerV2 {
                     shape_changed,
                 });
 
-                if last_checkpoint.elapsed() >= Duration::from_secs(1) {
+                if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                    let write_metadata =
+                        !metadata_published || metadata.shapes.len() != last_published_shapes_len;
                     let result = match incremental_writer.as_mut() {
-                        Some(writer) => {
-                            checkpoint_v2_telemetry(writer, &work_dir, &metadata, &events)
-                        }
+                        Some(writer) => checkpoint_v2_telemetry(
+                            writer,
+                            &work_dir,
+                            &metadata,
+                            &events,
+                            write_metadata,
+                            false,
+                        ),
                         None => write_v2_telemetry(
                             &work_dir,
                             &CursorTelemetryFileV2 {
@@ -1326,6 +1360,9 @@ impl CursorTrackerV2 {
                     };
                     if let Err(error) = result {
                         error!(error = %error, "failed to checkpoint cursor telemetry");
+                    } else if write_metadata {
+                        metadata_published = true;
+                        last_published_shapes_len = metadata.shapes.len();
                     }
                     last_checkpoint = Instant::now();
                 }
@@ -1344,7 +1381,9 @@ impl CursorTrackerV2 {
                 // The live file already holds every committed record; the
                 // final checkpoint appends the tail and commits the count,
                 // leaving a file byte-identical in format to a full write.
-                Some(writer) => checkpoint_v2_telemetry(writer, &work_dir, &metadata, &events),
+                Some(writer) => {
+                    checkpoint_v2_telemetry(writer, &work_dir, &metadata, &events, true, true)
+                }
                 None => write_v2_telemetry(
                     &work_dir,
                     &CursorTelemetryFileV2 {
@@ -3398,10 +3437,24 @@ mod tests {
         // Two checkpoints (3 + 2 events) then the final flush.
         let event_path = metadata.event_path(incremental_dir.path());
         let mut writer = IncrementalTelemetryWriter::create(&event_path).expect("create writer");
-        checkpoint_v2_telemetry(&mut writer, incremental_dir.path(), &metadata, &events[..3])
-            .expect("checkpoint 1");
-        checkpoint_v2_telemetry(&mut writer, incremental_dir.path(), &metadata, &events)
-            .expect("checkpoint 2");
+        checkpoint_v2_telemetry(
+            &mut writer,
+            incremental_dir.path(),
+            &metadata,
+            &events[..3],
+            false,
+            false,
+        )
+        .expect("checkpoint 1");
+        checkpoint_v2_telemetry(
+            &mut writer,
+            incremental_dir.path(),
+            &metadata,
+            &events,
+            true,
+            true,
+        )
+        .expect("checkpoint 2");
         drop(writer);
 
         // Reference: one full write of the same events.
@@ -3467,7 +3520,8 @@ mod tests {
         let header_len = (V2_EVENT_MAGIC.len() + 4 + 8) as u64;
         let first: Vec<CursorTelemetryEventV2> =
             (0..10).map(|i| checkpoint_event(i * 16)).collect();
-        checkpoint_v2_telemetry(&mut writer, dir.path(), &metadata, &first).expect("cp1");
+        checkpoint_v2_telemetry(&mut writer, dir.path(), &metadata, &first, false, false)
+            .expect("cp1");
         let len_after_first = std::fs::metadata(&event_path).unwrap().len();
         assert_eq!(
             len_after_first,
@@ -3479,7 +3533,7 @@ mod tests {
             (10..13).map(|i| checkpoint_event(i * 16)).collect();
         let mut all = first.clone();
         all.extend(second.iter().cloned());
-        checkpoint_v2_telemetry(&mut writer, dir.path(), &metadata, &all).expect("cp2");
+        checkpoint_v2_telemetry(&mut writer, dir.path(), &metadata, &all, true, true).expect("cp2");
         let len_after_second = std::fs::metadata(&event_path).unwrap().len();
         assert_eq!(
             len_after_second - len_after_first,

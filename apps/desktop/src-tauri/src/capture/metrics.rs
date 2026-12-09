@@ -75,6 +75,27 @@ pub struct CaptureProgress {
 }
 
 impl CaptureProgress {
+    /// Whether `line` belongs to FFmpeg's `-progress` key=value stream.
+    pub fn is_progress_line(line: &str) -> bool {
+        let Some((key, _)) = line.trim().split_once('=') else {
+            return false;
+        };
+        matches!(
+            key,
+            "frame"
+                | "fps"
+                | "bitrate"
+                | "total_size"
+                | "out_time_us"
+                | "out_time_ms"
+                | "out_time"
+                | "dup_frames"
+                | "drop_frames"
+                | "speed"
+                | "progress"
+        ) || key.starts_with("stream_")
+    }
+
     /// Fold one `key=value` progress line into this accumulator.
     ///
     /// Returns `true` only on the `progress=continue|end` terminator that

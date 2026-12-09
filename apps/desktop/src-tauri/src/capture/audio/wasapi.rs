@@ -9,10 +9,12 @@ use crate::capture::traits::{AudioCaptureTiming, TimelineAnchor};
 use crate::errors::Result;
 #[cfg(any(windows, test))]
 use std::fs::OpenOptions;
+#[cfg(any(windows, test))]
+use std::io::BufWriter;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,10 +33,18 @@ use wasapi::{
 };
 
 #[cfg(windows)]
-const AUDIO_BUFFER_DURATION_HNS: i64 = 100_000;
+const AUDIO_BUFFER_DURATION_HNS: i64 = 2_000_000;
 #[cfg(windows)]
 const AUDIO_EVENT_TIMEOUT_MS: u32 = 100;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(windows, test))]
+const WRITER_CHANNEL_CAPACITY: usize = 256;
+#[cfg(any(windows, test))]
+const RECYCLE_CHANNEL_CAPACITY: usize = 64;
+#[cfg(any(windows, test))]
+const WAV_BUF_WRITER_BYTES: usize = 256 * 1024;
+#[cfg(any(windows, test))]
+const WAV_PERIODIC_FLUSH_BYTES: u64 = 192_000;
 
 pub type WasapiSampleFormat = AudioSampleFormat;
 
@@ -555,6 +565,185 @@ fn resolve_endpoint_by_id(
 }
 
 #[cfg(windows)]
+struct AudioThreadPriorityGuard {
+    previous_priority: i32,
+    applied: bool,
+}
+
+#[cfg(windows)]
+impl AudioThreadPriorityGuard {
+    fn elevate() -> Self {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
+        unsafe {
+            let thread = GetCurrentThread();
+            let previous_priority = GetThreadPriority(thread);
+            if previous_priority == THREAD_PRIORITY_ERROR_RETURN {
+                return Self {
+                    previous_priority: 0,
+                    applied: false,
+                };
+            }
+            let applied = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+            Self {
+                previous_priority,
+                applied,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AudioThreadPriorityGuard {
+    fn drop(&mut self) {
+        if self.applied {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY,
+            };
+
+            unsafe {
+                let _ =
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.previous_priority));
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+struct AsyncWavWriter {
+    data_tx: Option<SyncSender<Vec<u8>>>,
+    recycle_rx: Receiver<Vec<u8>>,
+    handle: Option<JoinHandle<std::result::Result<std::fs::File, String>>>,
+}
+
+#[cfg(any(windows, test))]
+impl AsyncWavWriter {
+    fn spawn(file: std::fs::File, thread_name: &str) -> std::result::Result<Self, String> {
+        let (data_tx, data_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(RECYCLE_CHANNEL_CAPACITY);
+
+        let handle = thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let mut writer = BufWriter::with_capacity(WAV_BUF_WRITER_BYTES, file);
+                let mut unflushed_bytes: u64 = 0;
+
+                while let Ok(mut chunk) = data_rx.recv() {
+                    if !chunk.is_empty() {
+                        if let Err(error) = writer.write_all(&chunk) {
+                            return Err(format!("write WASAPI audio packet: {error}"));
+                        }
+                        unflushed_bytes = unflushed_bytes.saturating_add(chunk.len() as u64);
+                        if unflushed_bytes >= WAV_PERIODIC_FLUSH_BYTES {
+                            let _ = writer.flush();
+                            unflushed_bytes = 0;
+                        }
+                    }
+                    chunk.clear();
+                    let _ = recycle_tx.try_send(chunk);
+                }
+
+                writer
+                    .flush()
+                    .map_err(|error| format!("flush WASAPI WAV: {error}"))?;
+                writer
+                    .into_inner()
+                    .map_err(|error| format!("recover WASAPI WAV file: {}", error.error()))
+            })
+            .map_err(|error| format!("spawn WASAPI WAV writer: {error}"))?;
+
+        Ok(Self {
+            data_tx: Some(data_tx),
+            recycle_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn take_buffer(&self, len: usize) -> Vec<u8> {
+        let mut buf = self.recycle_rx.try_recv().unwrap_or_default();
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn write_chunk(&self, buf: Vec<u8>) -> std::result::Result<(), String> {
+        let Some(tx) = self.data_tx.as_ref() else {
+            return Err("WASAPI WAV writer closed".into());
+        };
+        tx.send(buf)
+            .map_err(|_| "WASAPI WAV writer stopped unexpectedly".into())
+    }
+
+    fn send_silence_frames(
+        &self,
+        data_bytes: &mut u64,
+        target_frames: u64,
+        block_align: usize,
+    ) -> std::result::Result<(), String> {
+        if block_align == 0 {
+            return Err("WAV block alignment must be positive".into());
+        }
+        let current_frames = *data_bytes / block_align as u64;
+        let mut remaining_frames = target_frames.saturating_sub(current_frames);
+        while remaining_frames > 0 {
+            let frames = remaining_frames.min(super::wav::SILENCE_CHUNK_FRAMES as u64) as usize;
+            let bytes = frames
+                .checked_mul(block_align)
+                .ok_or_else(|| "WAV silence payload size overflow".to_string())?;
+            let mut buf = self.take_buffer(bytes);
+            buf.fill(0);
+            self.write_chunk(buf)?;
+            *data_bytes = data_bytes
+                .checked_add(bytes as u64)
+                .ok_or_else(|| "WAV payload size overflow".to_string())?;
+            remaining_frames -= frames as u64;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::result::Result<std::fs::File, String> {
+        self.data_tx.take();
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| "WASAPI WAV writer handle missing".to_string())?;
+        handle
+            .join()
+            .map_err(|_| "WASAPI WAV writer thread panicked".to_string())?
+    }
+}
+
+/// Compute how many silence frames to insert when a microphone packet arrives
+/// with `DATA_DISCONTINUITY` and valid QPC timestamps. Small jitter (< 20 ms)
+/// yields `Some(0)`; implausible gaps (> 5 s) or regressions yield `None` so
+/// the caller marks the discontinuity unrecoverable.
+#[cfg(any(windows, test))]
+fn mic_discontinuity_silence_frames(
+    expected_qpc_100ns: Option<u64>,
+    packet_qpc_100ns: u64,
+    sample_rate: u32,
+) -> Option<u64> {
+    const MIN_FILL_GAP_HNS: u64 = 200_000; // 20 ms
+    const MAX_FILL_GAP_HNS: u64 = 50_000_000; // 5 s
+
+    if sample_rate == 0 {
+        return None;
+    }
+    let expected = expected_qpc_100ns?;
+    let gap_hns = packet_qpc_100ns.checked_sub(expected)?;
+    if gap_hns < MIN_FILL_GAP_HNS {
+        return Some(0);
+    }
+    if gap_hns > MAX_FILL_GAP_HNS {
+        return None;
+    }
+    let frames = u128::from(gap_hns).saturating_mul(u128::from(sample_rate)) / 10_000_000;
+    u64::try_from(frames).ok()
+}
+
+#[cfg(windows)]
 fn capture_worker(
     options: WasapiCaptureOptions,
     stop_requested: Arc<AtomicBool>,
@@ -602,6 +791,7 @@ fn capture_worker_inner(
     ready_tx: SyncSender<std::result::Result<Instant, String>>,
     level_bits: Arc<AtomicU32>,
 ) -> std::result::Result<WasapiWorkerResult, String> {
+    let _priority_guard = AudioThreadPriorityGuard::elevate();
     let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string());
     let enumerator = match enumerator {
         Ok(enumerator) => enumerator,
@@ -768,13 +958,24 @@ fn capture_worker_inner(
         let _ = finalize_wav(&mut file, data_bytes);
         return Err(format!("write WASAPI startup silence: {error}"));
     }
+    let writer_name = match options.kind {
+        WasapiCaptureKind::Microphone => "recordforge-wasapi-writer-mic",
+        WasapiCaptureKind::SystemLoopback => "recordforge-wasapi-writer-sys",
+    };
+    let wav_writer = match AsyncWavWriter::spawn(file, writer_name) {
+        Ok(writer) => writer,
+        Err(error) => {
+            let _ = audio_client.stop_stream();
+            return Err(error);
+        }
+    };
     let mut data_frames = data_bytes / block_align as u64;
-    let mut last_flush_bytes = data_bytes;
     let is_system_loopback = options.kind == WasapiCaptureKind::SystemLoopback;
     let mut captured_frames = 0u64;
     let mut first_packet_qpc_100ns = None;
     let mut last_packet_qpc_100ns = None;
     let mut last_packet_frames = 0u32;
+    let mut expected_next_qpc_100ns = None;
     let mut timestamp_errors = 0u32;
     let mut discontinuities = 0u32;
 
@@ -803,12 +1004,14 @@ fn capture_worker_inner(
                 Some(capacity) => capacity,
                 None => break 'capture Err("WASAPI packet buffer size overflow".into()),
             };
-            let mut packet = vec![0u8; capacity];
+            let mut packet = wav_writer.take_buffer(capacity);
             let (frames_read, buffer_info) = match capture_client.read_from_device(&mut packet) {
                 Ok(result) => result,
                 Err(error) => break 'capture Err(format!("read WASAPI audio packet: {error}")),
             };
-            if buffer_info.flags.timestamp_error || buffer_info.timestamp == 0 {
+            let timestamp_valid =
+                !(buffer_info.flags.timestamp_error || buffer_info.timestamp == 0);
+            if !timestamp_valid {
                 timestamp_errors = timestamp_errors.saturating_add(1);
             } else {
                 first_packet_qpc_100ns.get_or_insert(buffer_info.timestamp);
@@ -816,7 +1019,31 @@ fn capture_worker_inner(
                 last_packet_frames = frames_read;
             }
             if buffer_info.flags.data_discontinuity && captured_frames > 0 {
-                discontinuities = discontinuities.saturating_add(1);
+                if is_system_loopback || !timestamp_valid {
+                    discontinuities = discontinuities.saturating_add(1);
+                } else if let Some(missing_frames) = mic_discontinuity_silence_frames(
+                    expected_next_qpc_100ns,
+                    buffer_info.timestamp,
+                    options.sample_rate,
+                ) {
+                    if missing_frames > 0 {
+                        if let Err(error) = wav_writer.send_silence_frames(
+                            &mut data_bytes,
+                            data_frames.saturating_add(missing_frames),
+                            block_align,
+                        ) {
+                            break 'capture Err(error);
+                        }
+                        captured_frames = captured_frames.saturating_add(missing_frames);
+                        data_frames = data_bytes / block_align as u64;
+                        tracing::warn!(
+                            missing_frames,
+                            "filled WASAPI microphone discontinuity gap with silence"
+                        );
+                    }
+                } else {
+                    discontinuities = discontinuities.saturating_add(1);
+                }
             }
 
             // Loopback can stop delivering packets while the output endpoint is
@@ -834,13 +1061,12 @@ fn capture_worker_inner(
                     options.sample_rate,
                 );
                 if packet_start_frames > data_frames {
-                    if let Err(error) = append_silence_until(
-                        &mut file,
+                    if let Err(error) = wav_writer.send_silence_frames(
                         &mut data_bytes,
                         packet_start_frames,
                         block_align,
                     ) {
-                        break 'capture Err(format!("write WASAPI loopback silence: {error}"));
+                        break 'capture Err(error);
                     }
                 }
             }
@@ -862,8 +1088,9 @@ fn capture_worker_inner(
                 peak_amplitude(&packet[..payload_len], options.sample_format).to_bits(),
                 Ordering::Relaxed,
             );
-            if let Err(error) = file.write_all(&packet[..payload_len]) {
-                break 'capture Err(format!("write WASAPI audio packet: {error}"));
+            packet.truncate(payload_len);
+            if let Err(error) = wav_writer.write_chunk(packet) {
+                break 'capture Err(error);
             }
             let written_bytes = payload_len as u64;
             data_bytes = match data_bytes.checked_add(written_bytes) {
@@ -872,12 +1099,13 @@ fn capture_worker_inner(
             };
             captured_frames = captured_frames.saturating_add(u64::from(frames_read));
             data_frames = data_bytes / block_align as u64;
-
-            // Periodically flush OS write buffers every ~1 second (~192KB) so abrupt power loss or crashes
-            // do not lose captured audio packets in write buffers.
-            if data_bytes.saturating_sub(last_flush_bytes) >= 192_000 {
-                let _ = file.flush();
-                last_flush_bytes = data_bytes;
+            if timestamp_valid && frames_read > 0 {
+                let packet_duration_hns = u128::from(frames_read)
+                    .saturating_mul(10_000_000)
+                    .checked_div(u128::from(options.sample_rate))
+                    .unwrap_or(0) as u64;
+                expected_next_qpc_100ns =
+                    Some(buffer_info.timestamp.saturating_add(packet_duration_hns));
             }
 
             if buffer_info.flags.data_discontinuity {
@@ -890,9 +1118,16 @@ fn capture_worker_inner(
         }
     };
 
+    let writer_result = wav_writer.finish();
     let stop_result = audio_client
         .stop_stream()
         .map_err(|error| format!("stop WASAPI capture stream: {error}"));
+    let mut file = match writer_result {
+        Ok(file) => file,
+        Err(writer_error) => {
+            return Err(capture_result.err().unwrap_or(writer_error));
+        }
+    };
     if let Err(error) = capture_result {
         let _ = finalize_wav(&mut file, data_bytes);
         return Err(error);
@@ -1313,6 +1548,75 @@ mod tests {
     /// the default device and dropped selected loopback endpoints entirely.
     /// Run with:
     ///   cargo test -j 1 resolve_endpoint_by_id -- --ignored --nocapture
+    #[test]
+    fn mic_discontinuity_recovery_computes_silence_frames_and_rejects_glitches() {
+        let expected = 10_000_000u64;
+        // Small jitter (< 20 ms) requires no silence insertion.
+        assert_eq!(
+            mic_discontinuity_silence_frames(Some(expected), expected + 150_000, 48_000),
+            Some(0)
+        );
+        // 50 ms gap at 48 kHz = 2,400 frames.
+        assert_eq!(
+            mic_discontinuity_silence_frames(Some(expected), expected + 500_000, 48_000),
+            Some(2_400)
+        );
+        // > 5 s jump is treated as an unrecoverable clock anomaly.
+        assert_eq!(
+            mic_discontinuity_silence_frames(Some(expected), expected + 50_000_001, 48_000),
+            None
+        );
+        // Regressing QPC timestamp is rejected.
+        assert_eq!(
+            mic_discontinuity_silence_frames(Some(expected), expected - 1, 48_000),
+            None
+        );
+        assert_eq!(
+            mic_discontinuity_silence_frames(None, expected, 48_000),
+            None
+        );
+    }
+
+    #[test]
+    fn async_wav_writer_writes_chunks_and_silence_then_finalizes() {
+        let directory = tempfile::tempdir().expect("create temp dir");
+        let path = directory.path().join("async.wav");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open wav");
+        write_wav_header(&mut file, 48_000, 2, WasapiSampleFormat::Pcm16).expect("header");
+
+        let writer = AsyncWavWriter::spawn(file, "test-wav-writer").expect("spawn writer");
+        let mut data_bytes = 0u64;
+        writer
+            .send_silence_frames(&mut data_bytes, 100, 4)
+            .expect("write silence");
+        assert_eq!(data_bytes, 400);
+
+        let mut chunk = writer.take_buffer(8);
+        chunk.fill(0x2a);
+        writer.write_chunk(chunk).expect("write chunk");
+        data_bytes += 8;
+
+        let mut file = writer.finish().expect("finish writer");
+        let total = finalize_wav(&mut file, data_bytes).expect("finalize wav");
+        assert_eq!(total, WAV_HEADER_SIZE + 408);
+        drop(file);
+
+        let bytes = std::fs::read(&path).expect("read written wav");
+        assert_eq!(bytes.len(), (WAV_HEADER_SIZE + 408) as usize);
+        assert!(
+            bytes[WAV_HEADER_SIZE as usize..WAV_HEADER_SIZE as usize + 400]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        assert_eq!(&bytes[WAV_HEADER_SIZE as usize + 400..], &[0x2au8; 8]);
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires a Windows desktop session with audio endpoints"]

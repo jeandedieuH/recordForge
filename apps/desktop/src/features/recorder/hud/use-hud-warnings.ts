@@ -10,6 +10,7 @@ import {
   dismissMicSilence,
   evaluateCaptureHealth,
   evaluateMicSilence,
+  selectWorstDiagnostics,
   type CaptureHealthState,
   type MicSilenceState,
 } from "./hud-eval"
@@ -72,7 +73,7 @@ export function useHudWarnings(): { warning: HudWarning | null; dismiss: () => v
         at: Date.now(),
         recording: status?.state === "recording",
         recordingAgeMs: status?.recordedMs ?? null,
-        diagnostics: status?.cameraDiagnostics ?? status?.screenDiagnostics ?? null,
+        diagnostics: selectWorstDiagnostics(status?.screenDiagnostics, status?.cameraDiagnostics),
       })
       refresh()
     })

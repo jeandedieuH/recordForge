@@ -9,6 +9,7 @@ import {
   evaluateCaptureHealth,
   evaluateMicSilence,
   hudSourceLabel,
+  selectWorstDiagnostics,
 } from "./hud-eval"
 
 const DIAGNOSTICS: CaptureDiagnostics = {
@@ -162,5 +163,36 @@ describe("evaluateCaptureHealth", () => {
     state = evaluateCaptureHealth(state, input({ recording: false }))
     for (let i = 0; i < 2; i++) state = evaluateCaptureHealth(state, input({ diagnostics: slow }))
     expect(state.degraded).toBe(false) // only 2 bad polls after reset
+  })
+})
+
+describe("selectWorstDiagnostics", () => {
+  it("picks degraded screen diagnostics even when camera is healthy", () => {
+    const healthyCam = { ...DIAGNOSTICS, processId: 2 }
+    const slowScreen = {
+      ...DIAGNOSTICS,
+      processId: 1,
+      progress: { ...DIAGNOSTICS.progress, speed: 0.6 },
+    }
+    expect(selectWorstDiagnostics(slowScreen, healthyCam)?.processId).toBe(1)
+  })
+
+  it("picks degraded camera diagnostics when screen is healthy", () => {
+    const healthyScreen = { ...DIAGNOSTICS, processId: 1 }
+    const starvedCam = {
+      ...DIAGNOSTICS,
+      processId: 2,
+      progress: { ...DIAGNOSTICS.progress, outputFps: 18 },
+    }
+    expect(selectWorstDiagnostics(healthyScreen, starvedCam)?.processId).toBe(2)
+  })
+
+  it("picks lower speed when both are healthy and handles missing sides", () => {
+    const fasterScreen = { ...DIAGNOSTICS, processId: 1, progress: { speed: 1.0, outputFps: 30 } }
+    const slowerCam = { ...DIAGNOSTICS, processId: 2, progress: { speed: 0.95, outputFps: 30 } }
+    expect(selectWorstDiagnostics(fasterScreen, slowerCam)?.processId).toBe(2)
+    expect(selectWorstDiagnostics(fasterScreen, null)?.processId).toBe(1)
+    expect(selectWorstDiagnostics(null, slowerCam)?.processId).toBe(2)
+    expect(selectWorstDiagnostics(null, null)).toBeNull()
   })
 })

@@ -89,11 +89,11 @@ pub fn emit_finalization_progress(
 }
 
 /// Broadcast the live audio levels (`{ microphone, systemAudio }` peaks,
-/// `null` when unavailable) for the recording HUD meter. Emitted by the
-/// ~12 Hz ticker while the recorder state is `Recording`.
+/// `null` when unavailable) for the recording HUD meter. Targeted only to the
+/// `"floating"` toolbar window so 12 Hz updates do not wake unrelated webviews.
 pub fn emit_recorder_audio_level(handle: &tauri::AppHandle, levels: &AudioLevels) -> Result<()> {
     handle
-        .emit(event_names::RECORDER_AUDIO_LEVEL, levels)
+        .emit_to("floating", event_names::RECORDER_AUDIO_LEVEL, levels)
         .map_err(|e| {
             crate::errors::InternalError::Unknown(format!("emit recorder audio level: {e}")).into()
         })

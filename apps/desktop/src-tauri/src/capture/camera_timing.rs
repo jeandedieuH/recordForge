@@ -126,11 +126,40 @@ pub(crate) struct CameraTimingState {
 }
 
 impl CameraTimingState {
+    /// Whether the startup clock epoch and frame-0 origin are locked (or
+    /// permanently rejected). Once settled, later packet/stats lines can be
+    /// discarded without locking or validating, and a late USB glitch cannot
+    /// retroactively invalidate the startup origin.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.rejection.is_some()
+            || (self.samples >= CLOCK_SAMPLE_LIMIT && self.first_input_100ns.is_some())
+    }
+
+    /// Cheap prefix check for lines owned by the camera timing parser. Used by
+    /// the stderr reader thread to skip timing lines without locking once
+    /// `is_settled()` holds.
+    pub(crate) fn is_timing_line(line: &str) -> bool {
+        if line
+            .strip_prefix(CAMERA_FRAME_STATS_PREFIX)
+            .is_some_and(|rest| rest.starts_with(' '))
+        {
+            return true;
+        }
+        line.strip_prefix("[dshow @ ")
+            .or_else(|| line.strip_prefix("[in#0/dshow @ "))
+            .and_then(|line| line.split_once("] ").map(|(_, rest)| rest))
+            .is_some_and(|rest| rest.starts_with("passing through packet of type video size "))
+    }
+
     /// Fold one stderr line into the timing state. Returns `true` when the
     /// line is camera-timing telemetry that has been consumed — the caller
     /// must NOT forward it to the stderr buffer or logs (packet lines carry
     /// the raw device name as a suffix, which must never persist).
     pub(crate) fn observe(&mut self, line: &str, elapsed: Duration) -> bool {
+        if self.is_settled() && Self::is_timing_line(line) {
+            return true;
+        }
+
         // Per-frame encoder stats: only frame 0 carries the camera origin.
         // Later frames are consumed without allocating a field vector.
         if let Some(rest) = line
@@ -495,9 +524,10 @@ mod tests {
         }
         let settled = state.first_frame_offset_ms(STARTUP_LIMIT);
         assert_eq!(settled, Some(200));
+        assert!(state.is_settled());
 
         // A delayed tail callback with a wildly different implied origin must
-        // not move the estimate — but validity checks still apply.
+        // not move the estimate.
         let sample = 10_000_000_000 + CLOCK_SAMPLE_LIMIT as i64 * 1_000_000;
         assert!(state.observe(
             &packet_line(sample, sample + 6_000_000),
@@ -505,7 +535,8 @@ mod tests {
         ));
         assert_eq!(state.first_frame_offset_ms(STARTUP_LIMIT), settled);
 
-        // Chosen/sample monotonicity is still enforced past the limit.
+        // Once settled, a late USB/driver timestamp glitch must not
+        // retroactively discard the locked startup origin.
         let bad_sample = sample + 1_000_000;
         assert!(state.observe(
             &format!(
@@ -516,7 +547,33 @@ mod tests {
             ),
             Duration::from_millis(2_000)
         ));
+        assert_eq!(state.first_frame_offset_ms(STARTUP_LIMIT), settled);
+    }
+
+    #[test]
+    fn anomalies_before_sample_limit_still_reject() {
+        let mut state = CameraTimingState::default();
+        assert!(state.observe(&stats_line(10_000_000_000), Duration::ZERO));
+        for n in 0..3i64 {
+            let sample = 10_000_000_000 + n * 1_000_000;
+            assert!(state.observe(
+                &packet_line(sample, sample + 6_000_000),
+                Duration::from_millis(800 + n as u64 * 100)
+            ));
+        }
+        assert!(!state.is_settled());
+        let bad_sample = 10_003_000_000i64;
+        assert!(state.observe(
+            &format!(
+                "[dshow @ 1] passing through packet of type video size 1 timestamp {} orig timestamp {} graph timestamp {} diff 0 Cam",
+                bad_sample - 1,
+                bad_sample,
+                bad_sample + 1_000_000
+            ),
+            Duration::from_millis(1_100)
+        ));
         assert_eq!(state.first_frame_offset_ms(STARTUP_LIMIT), None);
+        assert!(state.is_settled());
     }
 
     #[test]

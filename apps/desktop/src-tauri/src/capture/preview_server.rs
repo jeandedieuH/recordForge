@@ -53,15 +53,18 @@ pub struct FrameBroadcaster {
 }
 
 impl FrameBroadcaster {
-    /// Publish a single JPEG frame: swap the latest slot, bump the sequence,
-    /// and wake writers. No network IO happens here — writers that are too
-    /// slow simply never see the overwritten frame.
-    pub fn broadcast(&self, frame: &[u8]) {
+    /// Whether at least one preview HTTP client is currently connected.
+    pub fn has_clients(&self) -> bool {
+        self.clients.load(Ordering::Relaxed) > 0
+    }
+
+    /// Publish a single JPEG frame from an existing `Arc<[u8]>` without extra
+    /// copying: swap the latest slot, bump the sequence, and wake writers.
+    pub fn broadcast_arc(&self, frame: Arc<[u8]>) {
         if frame.is_empty() {
             return;
         }
 
-        let frame: Arc<[u8]> = Arc::from(frame);
         if let Ok(mut latest) = self.latest.0.lock() {
             latest.sequence = latest.sequence.wrapping_add(1);
             latest.frame = Some(frame);
@@ -69,6 +72,16 @@ impl FrameBroadcaster {
         // Wake writers AFTER releasing the lock so they do not pile up on the
         // mutex we are still holding.
         self.latest.1.notify_all();
+    }
+
+    /// Publish a single JPEG frame: swap the latest slot, bump the sequence,
+    /// and wake writers. No network IO happens here — writers that are too
+    /// slow simply never see the overwritten frame.
+    pub fn broadcast(&self, frame: &[u8]) {
+        if frame.is_empty() {
+            return;
+        }
+        self.broadcast_arc(Arc::from(frame));
     }
 
     /// Retrieve a clone of the most recent frame if available.
@@ -397,6 +410,92 @@ fn stream_webcam_preview(
 /// dropped and parsing resumes at the next SOI.
 const MAX_PENDING_JPEG_BYTES: usize = 4 * 1024 * 1024;
 
+/// Incremental O(n) JPEG frame extractor for streaming `image2pipe` stdout.
+///
+/// Tracks `scan_pos` across reads so multi-chunk frames never re-scan already
+/// inspected bytes for EOI (`0xFF 0xD9`), and returns `Arc<[u8]>` directly so
+/// `FrameBroadcaster::broadcast_arc` avoids a second buffer copy.
+#[derive(Debug, Default)]
+pub struct JpegFrameExtractor {
+    buffer: Vec<u8>,
+    scan_pos: usize,
+    in_frame: bool,
+}
+
+impl JpegFrameExtractor {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buffer: Vec::with_capacity(capacity),
+            scan_pos: 0,
+            in_frame: false,
+        }
+    }
+
+    /// Drop any buffered partial frame state (e.g. when no preview clients are connected).
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.scan_pos = 0;
+        self.in_frame = false;
+    }
+
+    /// Append `chunk` and extract every complete JPEG frame found.
+    pub fn push_and_extract(&mut self, chunk: &[u8]) -> Vec<Arc<[u8]>> {
+        if !chunk.is_empty() {
+            self.buffer.extend_from_slice(chunk);
+        }
+        let mut frames = Vec::new();
+
+        loop {
+            if !self.in_frame {
+                let soi_pos = self.buffer.windows(2).position(|w| w == [0xFF, 0xD8]);
+                let Some(start) = soi_pos else {
+                    if let Some(last_ff) = self.buffer.iter().rposition(|&b| b == 0xFF) {
+                        self.buffer.drain(0..last_ff);
+                    } else {
+                        self.buffer.clear();
+                    }
+                    self.scan_pos = 0;
+                    break;
+                };
+                if start > 0 {
+                    self.buffer.drain(0..start);
+                }
+                self.in_frame = true;
+                self.scan_pos = 2;
+            }
+
+            let search_from = self.scan_pos.max(2).min(self.buffer.len());
+            let eoi_offset = self.buffer[search_from..]
+                .windows(2)
+                .position(|w| w == [0xFF, 0xD9]);
+            let Some(rel_eoi) = eoi_offset else {
+                if self.buffer.len() > MAX_PENDING_JPEG_BYTES {
+                    if self.buffer.last() == Some(&0xFF) {
+                        self.buffer.drain(0..self.buffer.len() - 1);
+                    } else {
+                        self.buffer.clear();
+                    }
+                    self.in_frame = false;
+                    self.scan_pos = 0;
+                } else {
+                    // Retain one overlapping byte so a split `0xFF | 0xD9` across
+                    // chunks is matched on the next read without re-scanning.
+                    self.scan_pos = self.buffer.len().saturating_sub(1).max(2);
+                }
+                break;
+            };
+
+            let end = search_from + rel_eoi + 2;
+            frames.push(Arc::from(&self.buffer[..end]));
+            self.buffer.drain(0..end);
+            self.in_frame = false;
+            self.scan_pos = 0;
+        }
+
+        frames
+    }
+}
+
 /// Parse and slice contiguous JPEG frames from a streaming byte buffer.
 ///
 /// Looks for JPEG delimiters: SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`).
@@ -589,6 +688,27 @@ mod tests {
         let dummy_jpeg = vec![0xFF, 0xD8, 0x00, 0xFF, 0xD9];
         broadcaster.broadcast(&dummy_jpeg);
         assert_eq!(broadcaster.latest_frame(), Some(dummy_jpeg));
+
+        let mut extractor = JpegFrameExtractor::with_capacity(64);
+        let chunk1 = vec![0x00, 0xFF];
+        let chunk2 = vec![0xD8, 0xAA, 0xFF];
+        let chunk3 = vec![0xD9, 0xFF, 0xD8, 0xBB, 0xFF, 0xD9];
+
+        assert!(extractor.push_and_extract(&chunk1).is_empty());
+        assert!(extractor.push_and_extract(&chunk2).is_empty());
+        let extracted = extractor.push_and_extract(&chunk3);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(&*extracted[0], &[0xFF, 0xD8, 0xAA, 0xFF, 0xD9]);
+        assert_eq!(&*extracted[1], &[0xFF, 0xD8, 0xBB, 0xFF, 0xD9]);
+
+        // Oversized unterminated frame is bounded and recovers at the next SOI.
+        extractor.clear();
+        let mut huge = vec![0xFF, 0xD8];
+        huge.resize(MAX_PENDING_JPEG_BYTES + 4, 0x11);
+        assert!(extractor.push_and_extract(&huge).is_empty());
+        let recovered = extractor.push_and_extract(&[0xFF, 0xD8, 0x42, 0xFF, 0xD9]);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(&*recovered[0], &[0xFF, 0xD8, 0x42, 0xFF, 0xD9]);
 
         server.stop();
     }
