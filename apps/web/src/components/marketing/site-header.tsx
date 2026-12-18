@@ -1,5 +1,5 @@
 import { Link, useLocation } from "@tanstack/react-router"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { buttonVariants, cn } from "@recordforge/ui"
 import { GITHUB_URL } from "../../lib/releases"
 import { GitHubIcon } from "./github-icon"
@@ -18,10 +18,15 @@ export function SiteHeader() {
   const [menuOpen, setMenuOpen] = useState(false)
   const location = useLocation()
 
-  // Close the mobile menu whenever the route changes.
-  useEffect(() => {
+  // Close the mobile menu whenever the route changes. Adjusting state
+  // during render (guarded by the previous-key comparison) is the React-
+  // recommended alternative to a setState-in-effect cascade.
+  const locationKey = `${location.pathname}#${location.hash}`
+  const [prevLocationKey, setPrevLocationKey] = useState(locationKey)
+  if (prevLocationKey !== locationKey) {
+    setPrevLocationKey(locationKey)
     setMenuOpen(false)
-  }, [location.pathname, location.hash])
+  }
 
   return (
     <header className="fixed inset-x-0 top-0 z-40 px-4 pt-4">

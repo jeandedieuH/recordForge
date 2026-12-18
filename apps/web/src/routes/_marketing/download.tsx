@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { convexQuery } from "@convex-dev/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { AppWindow, Command, ExternalLink, Terminal } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useSyncExternalStore } from "react"
 import { api } from "../../../convex/_generated/api"
 import { DownloadHero } from "../../components/download/download-hero"
 import { PlatformCard } from "../../components/download/platform-card"
@@ -13,6 +13,16 @@ import {
   type DetectedPlatform,
   type DownloadPlatform,
 } from "../../lib/releases"
+
+// The detected platform never changes during a session, so there is nothing
+// to subscribe to — the external store is effectively a constant.
+function subscribeToNothing() {
+  return () => {}
+}
+
+function getServerPlatformSnapshot(): DetectedPlatform {
+  return "other"
+}
 
 const PLATFORMS: { platform: DownloadPlatform; icon: typeof AppWindow }[] = [
   { platform: "windows", icon: AppWindow },
@@ -44,13 +54,14 @@ export const Route = createFileRoute("/_marketing/download")({
 
 function DownloadPage() {
   const { release } = Route.useLoaderData()
-  // Detection runs after hydration so SSR and the first client render agree.
-  const [detected, setDetected] = useState<DetectedPlatform>("other")
+  // Detection must not run during SSR, so the server snapshot stays "other"
+  // and the real platform is only read on the client after hydration.
+  const detected = useSyncExternalStore(
+    subscribeToNothing,
+    detectPlatform,
+    getServerPlatformSnapshot,
+  )
   const { data: stats } = useQuery(convexQuery(api.downloads.stats, {}))
-
-  useEffect(() => {
-    setDetected(detectPlatform())
-  }, [])
 
   return (
     <>

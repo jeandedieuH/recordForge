@@ -109,12 +109,15 @@ pub fn create_tray(app: &tauri::AppHandle) -> Result<()> {
         .or_else(|| tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).ok())
         .ok_or_else(|| InternalError::Unknown("no tray icon available".into()))?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        // macOS template icon: black/alpha artwork the system recolors for
-        // the menu bar's light/dark appearance — required for a native look.
-        // The flag is ignored on Windows/Linux where icons render as-is.
-        .icon_as_template(cfg!(target_os = "macos"))
+    // macOS template icon: black/alpha artwork the system recolors for
+    // the menu bar's light/dark appearance — required for a native look.
+    // Windows/Linux render the icon as-is.
+    #[cfg(target_os = "macos")]
+    let builder = TrayIconBuilder::with_id(TRAY_ID).icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = TrayIconBuilder::with_id(TRAY_ID).icon(icon);
+
+    builder
         .tooltip("RecordForge")
         .menu(&menu)
         // Left-click focuses the app instead of opening the menu (Windows
