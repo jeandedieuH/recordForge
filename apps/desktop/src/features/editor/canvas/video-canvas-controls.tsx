@@ -60,7 +60,9 @@ export function VideoCanvasControls({
   children,
 }: VideoCanvasControlsProps) {
   const execute = useTimelineStore((state) => state.execute)
-  const isNon16x9 = Boolean(aspectRatio && aspectRatio !== "16:9")
+  // `disabled` covers Smart fill: the fill follows the cursor, so the manual
+  // vertical-position gesture and its HUD are retired while it holds the frame.
+  const isNon16x9 = Boolean(aspectRatio && aspectRatio !== "16:9") && !disabled
 
   const [isHovered, setIsHovered] = useState(false)
   const [isDragging, setIsDragging] = useState(false)

@@ -45,6 +45,10 @@ pub struct RenderCanvas {
     pub aspect_ratio: Option<String>,
     #[serde(default)]
     pub video_position_y: Option<f64>,
+    /// Smart fill screen framing settings (ADR 024). Absent = Auto; the resolved
+    /// framing keyframes live on the render plan.
+    #[serde(default)]
+    pub screen_framing: Option<RenderScreenFramingSettings>,
     /// Frame border (spec-010 canvas styling). `border_style` selects the
     /// treatment, `border_gradient` carries the ramp for `gradient`.
     #[serde(default)]
@@ -65,6 +69,23 @@ pub struct RenderCanvas {
     #[serde(default)]
     pub motion_blur: Option<RenderMotionBlur>,
     pub cursor_settings: CursorSettings,
+}
+
+/// Smart fill screen framing settings (ADR 024) carried on the canvas.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct RenderScreenFramingSettings {
+    pub mode: String,
+    pub intensity: f64,
+}
+
+impl Default for RenderScreenFramingSettings {
+    fn default() -> Self {
+        Self {
+            mode: "auto".into(),
+            intensity: 1.5,
+        }
+    }
 }
 
 /// Per-motion-source shutter strengths (`0` = off, `1` = 60 ms reference exposure).

@@ -9662,6 +9662,20 @@ fn validate_canvas(canvas: &cursor::RenderCanvas) -> Result<()> {
             InternalError::Media("render canvas video position Y is invalid".into()).into(),
         );
     }
+    if let Some(framing) = &canvas.screen_framing {
+        if !matches!(framing.mode.as_str(), "auto" | "on" | "off") {
+            return Err(InternalError::Media(format!(
+                "unsupported screen framing mode: {}",
+                framing.mode
+            ))
+            .into());
+        }
+        if !framing.intensity.is_finite() || !(1.0..=2.0).contains(&framing.intensity) {
+            return Err(
+                InternalError::Media("screen framing intensity is invalid".into()).into(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -14736,6 +14750,36 @@ mod tests {
         assert!(validate_canvas(&canvas).is_err());
         canvas.video_position_y = Some(f64::NAN);
         assert!(validate_canvas(&canvas).is_err());
+    }
+
+    #[test]
+    fn test_validate_canvas_screen_framing() {
+        let mut canvas = cursor::RenderCanvas {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            ..Default::default()
+        };
+        assert!(validate_canvas(&canvas).is_ok());
+        for mode in &["auto", "on", "off"] {
+            canvas.screen_framing = Some(cursor::RenderScreenFramingSettings {
+                mode: (*mode).into(),
+                intensity: 1.5,
+            });
+            assert!(validate_canvas(&canvas).is_ok());
+        }
+        canvas.screen_framing = Some(cursor::RenderScreenFramingSettings {
+            mode: "always".into(),
+            intensity: 1.5,
+        });
+        assert!(validate_canvas(&canvas).is_err());
+        for intensity in [0.5, 2.5, f64::NAN] {
+            canvas.screen_framing = Some(cursor::RenderScreenFramingSettings {
+                mode: "auto".into(),
+                intensity,
+            });
+            assert!(validate_canvas(&canvas).is_err());
+        }
     }
 
     #[test]

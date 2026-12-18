@@ -161,6 +161,22 @@ export const DEFAULT_CANVAS_BACKGROUND =
 export const backgroundFitSchema = z.enum(["cover", "contain", "fill"]).default("cover")
 export type BackgroundFit = z.infer<typeof backgroundFitSchema>
 
+// Smart fill (follow cursor) screen framing (ADR 024). `auto` fills the screen
+// slot whenever the fitted recording would letterbox and no camera is visible;
+// `on` / `off` pin the framing. `intensity` (1–2) caps the extra zoom applied
+// over the cover-minimum fill view while the cursor is active.
+export const screenFramingModeSchema = z.enum(["auto", "on", "off"])
+export type ScreenFramingMode = z.infer<typeof screenFramingModeSchema>
+
+export const screenFramingSettingsSchema = z.object({
+  mode: screenFramingModeSchema.default("auto"),
+  intensity: z.number().min(1).max(2).default(1.5),
+})
+export type ScreenFramingSettings = z.infer<typeof screenFramingSettingsSchema>
+
+export const defaultScreenFramingSettings: ScreenFramingSettings =
+  screenFramingSettingsSchema.parse({})
+
 // Frame border treatments (spec-010 canvas styles). `solid` is the plain stroke
 // the camera bubble has always had; `gradient` ramps `borderGradient` around the
 // ring; `double` paints two concentric strokes with a gap; `glass` paints a
@@ -190,6 +206,8 @@ export const timelineCanvasSchema = z.object({
   // canvas edits persist them, and render helpers apply safe defaults when absent.
   aspectRatio: canvasAspectRatioSchema.optional(),
   videoPositionY: z.number().min(0).max(1).default(0.5).optional(),
+  // Smart fill screen framing (ADR 024). Absent = Auto.
+  screenFraming: screenFramingSettingsSchema.optional(),
   shadowColor: z.string().optional(),
   shadowBlur: z.number().min(0).optional(),
   shadowOffsetX: z.number().optional(),
@@ -1397,6 +1415,93 @@ export const renderPlanCameraLayoutSchema = z.object({
 
 export type RenderPlanCameraLayout = z.infer<typeof renderPlanCameraLayoutSchema>
 
+// Smart fill screen framing (ADR 024): sampled source→canvas poses. Gaps
+// between windows fall back to the legacy fit/slot placement. Preview and both
+// renderers interpolate linearly between keyframes.
+export const renderPlanScreenFramingKeyframeSchema = z.object({
+  timeMs: z.number().transform(Math.round).pipe(z.number().int().min(0)),
+  // Source sub-rect shown, normalized to [0, 1]² of the screen recording.
+  sourceX: z.number().min(0).max(1),
+  sourceY: z.number().min(0).max(1),
+  sourceWidth: z.number().positive().max(1),
+  sourceHeight: z.number().positive().max(1),
+  // Canvas-space destination rect the source sub-rect is drawn into.
+  destX: z.number(),
+  destY: z.number(),
+  destWidth: z.number().min(0),
+  destHeight: z.number().min(0),
+})
+
+export type RenderPlanScreenFramingKeyframe = z.infer<typeof renderPlanScreenFramingKeyframeSchema>
+
+export const renderPlanScreenFramingWindowSchema = z
+  .object({
+    startMs: z.number().transform(Math.round).pipe(z.number().int().min(0)),
+    endMs: z.number().transform(Math.round).pipe(z.number().int().positive()),
+    // `fill` holds the cover crop; `transition` blends between fit and fill
+    // (lane camera-hide transitions).
+    mode: z.enum(["fill", "transition"]),
+    keyframes: z.array(renderPlanScreenFramingKeyframeSchema).min(2),
+  })
+  .superRefine((window, context) => {
+    if (window.endMs <= window.startMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["endMs"],
+        message: "Screen framing window must have a positive duration",
+      })
+    }
+    const first = window.keyframes[0]
+    const last = window.keyframes[window.keyframes.length - 1]
+    if (first && first.timeMs !== window.startMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["keyframes", 0, "timeMs"],
+        message: "Screen framing keyframes must start at the window start",
+      })
+    }
+    if (last && last.timeMs !== window.endMs) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["keyframes", window.keyframes.length - 1, "timeMs"],
+        message: "Screen framing keyframes must end at the window end",
+      })
+    }
+    for (let index = 1; index < window.keyframes.length; index++) {
+      const previous = window.keyframes[index - 1]
+      const current = window.keyframes[index]
+      if (previous && current && current.timeMs <= previous.timeMs) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["keyframes", index, "timeMs"],
+          message: "Screen framing keyframes must be strictly increasing",
+        })
+      }
+    }
+  })
+
+export type RenderPlanScreenFramingWindow = z.infer<typeof renderPlanScreenFramingWindowSchema>
+
+export const renderPlanScreenFramingSchema = z
+  .object({
+    windows: z.array(renderPlanScreenFramingWindowSchema).min(1),
+  })
+  .superRefine((framing, context) => {
+    for (let index = 1; index < framing.windows.length; index++) {
+      const previous = framing.windows[index - 1]
+      const current = framing.windows[index]
+      if (previous && current && current.startMs < previous.endMs) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["windows", index, "startMs"],
+          message: "Screen framing windows must not overlap",
+        })
+      }
+    }
+  })
+
+export type RenderPlanScreenFraming = z.infer<typeof renderPlanScreenFramingSchema>
+
 // Unified visual layer stack (F4). Screen is pinned to the bottom and captions
 // and cursor stay on top; this records the order the renderers draw the middle
 // band in (video layers and the camera bubble alternate by track order).
@@ -1763,6 +1868,8 @@ export const renderPlanSchema = z
     zoomSegments: z.array(renderPlanZoomSegmentSchema).default([]),
     // Camera layout lane (#5): per-frame camera/screen poses.
     cameraLayouts: z.array(renderPlanCameraLayoutSchema).default([]),
+    // Smart fill screen framing (ADR 024). Absent = legacy fit placement.
+    screenFraming: renderPlanScreenFramingSchema.optional(),
     // Draw order for the middle band (F3/F4): video layers and the camera
     // bubble in track order. Absent means "camera first, then overlays".
     layerOrder: z.array(renderPlanLayerEntrySchema).default([]),

@@ -38,6 +38,11 @@ interface PlaybackOverlaysProps {
   cursorTelemetry: CursorTelemetryFile | null
   /** Wrapper around the screen's A/B video slots (the zoom transform target). */
   surfaceRef: React.RefObject<HTMLDivElement | null>
+  /** Smart fill: crop clip + framing pose wrappers inside `surfaceRef`. */
+  clipRef: React.RefObject<HTMLDivElement | null>
+  framingRef: React.RefObject<HTMLDivElement | null>
+  /** Native screen recording dimensions (smart fill aspect + pose mapping). */
+  screenSourceSize?: { width: number; height: number } | null
   videoBounds: PlaybackVideoBounds
   isZoomFraming: boolean
   selectedZoomSegment: ManualZoomSegment | null
@@ -61,6 +66,9 @@ export function PlaybackOverlays({
   cursorEngine,
   cursorTelemetry,
   surfaceRef,
+  clipRef,
+  framingRef,
+  screenSourceSize,
   videoBounds,
   isZoomFraming,
   selectedZoomSegment,
@@ -70,8 +78,12 @@ export function PlaybackOverlays({
   const playheadMs = usePlayheadMs()
 
   const composition = useMemo(
-    () => resolvePreviewComposition(timeline, playheadMs, { cursorEngine }),
-    [cursorEngine, timeline, playheadMs],
+    () =>
+      resolvePreviewComposition(timeline, playheadMs, {
+        cursorEngine,
+        sourceSize: screenSourceSize,
+      }),
+    [cursorEngine, timeline, playheadMs, screenSourceSize],
   )
 
   const cssZoomTransform = useMemo(
@@ -102,6 +114,46 @@ export function PlaybackOverlays({
     }
   }, [cssZoomTransform, isZoomFraming, surfaceRef])
 
+  // Smart fill: position the crop clip at the framing destination and map the
+  // video through the source crop. Legacy fit keeps the plain surface.
+  const screenFraming = composition?.screen.framing
+  useEffect(() => {
+    const clip = clipRef.current
+    const framingEl = framingRef.current
+    if (!clip || !framingEl) return
+    if (!screenFraming || screenFraming.mode === "fit" || !screenSourceSize) {
+      clip.style.left = "0px"
+      clip.style.top = "0px"
+      clip.style.width = "100%"
+      clip.style.height = "100%"
+      framingEl.style.transform = ""
+      return
+    }
+    const cssPerCanvas = Math.max(1e-4, videoBounds.canvasScale ?? videoBounds.scale)
+    const originX = videoBounds.left / cssPerCanvas
+    const originY = videoBounds.top / cssPerCanvas
+    const { source, dest } = screenFraming.pose
+    const boxW = Math.max(1, dest.width * cssPerCanvas)
+    const boxH = Math.max(1, dest.height * cssPerCanvas)
+    clip.style.left = `${(dest.x - originX) * cssPerCanvas}px`
+    clip.style.top = `${(dest.y - originY) * cssPerCanvas}px`
+    clip.style.width = `${boxW}px`
+    clip.style.height = `${boxH}px`
+    // Base `object-contain` image box inside the clip, mapped so the selected
+    // source sub-rect fills the clip exactly.
+    const baseScale = Math.min(boxW / screenSourceSize.width, boxH / screenSourceSize.height)
+    const imageWidth = screenSourceSize.width * baseScale
+    const x0 = (boxW - imageWidth) / 2
+    const y0 = (boxH - screenSourceSize.height * baseScale) / 2
+    const fullWidth = boxW / Math.max(1e-6, source.width)
+    const scale = fullWidth / Math.max(1e-6, imageWidth)
+    const translateX = -(source.x / Math.max(1e-6, source.width)) * boxW - x0 * scale
+    const translateY = -(source.y / Math.max(1e-6, source.height)) * boxH - y0 * scale
+    framingEl.style.transform = `matrix(${scale}, 0, 0, ${scale}, ${translateX}, ${translateY})`
+  }, [screenFraming, screenSourceSize, videoBounds, clipRef, framingRef])
+
+  const framingActive = screenFraming !== undefined && screenFraming.mode !== "fit"
+
   // Real-time GPU shutter-strip motion blur for zoom & pan: deterministic at
   // any timestamp so paused frames, scrubbing, and playback all match export.
   const blurSetting = timeline.canvas.motionBlur
@@ -113,6 +165,9 @@ export function PlaybackOverlays({
 
   const screenMotionBlurStrip = useMemo(() => {
     if (!screenBlurEnabled || isZoomFraming || !composition?.screen.active) return null
+    // Under smart fill the framed view already pans with the cursor; the zoom
+    // shutter strip follows the fitted plate and would not align.
+    if (framingActive) return null
     return resolveScreenMotionBlurStrip(
       timeline,
       playheadMs,
@@ -122,6 +177,7 @@ export function PlaybackOverlays({
   }, [
     screenBlurEnabled,
     isZoomFraming,
+    framingActive,
     composition?.screen.active,
     timeline,
     playheadMs,
@@ -133,6 +189,7 @@ export function PlaybackOverlays({
   const cursorMotionBlurSamples = useMemo(() => {
     if (!blurSetting?.enabled || (blurSetting.cursor ?? 0) <= 0) return undefined
     if (!composition?.cursor.active || !cursorEngine) return undefined
+    if (framingActive) return undefined
     const samples = resolveCursorMotionBlurSamples(
       timeline,
       playheadMs,
@@ -143,6 +200,7 @@ export function PlaybackOverlays({
     return samples.length > 1 ? samples : undefined
   }, [
     blurSetting,
+    framingActive,
     composition?.cursor.active,
     cursorEngine,
     timeline,
@@ -174,6 +232,18 @@ export function PlaybackOverlays({
   const displayCursorPoint = useMemo(() => {
     if (!cursorPointAtPlayhead) return null
     const activeZoom = isZoomFraming ? null : composition?.screen.zoomTransform
+    if (framingActive) {
+      // Smart fill: `cursorPointAtPlayhead` is already in canvas pixels (mapped
+      // through the framing pose) and the surface spans the canvas, so only the
+      // canvas-space zoom crop remains to apply.
+      const canvasPoint = mapCursorPointThroughZoom(
+        cursorPointAtPlayhead,
+        { width: timeline.canvas.width, height: timeline.canvas.height },
+        { width: timeline.canvas.width, height: timeline.canvas.height },
+        activeZoom,
+      )
+      return { x: canvasPoint.x, y: canvasPoint.y }
+    }
     const localPoint =
       composition?.cursor.frame && cursorTelemetry
         ? fitCursorPoint(
@@ -195,6 +265,7 @@ export function PlaybackOverlays({
     }
   }, [
     cursorPointAtPlayhead,
+    framingActive,
     isZoomFraming,
     composition?.screen.zoomTransform,
     composition?.cursor.frame,
@@ -252,6 +323,7 @@ export function PlaybackOverlays({
           offsetY={videoBounds.top}
           borderRadius={borderRadius}
           zoomTransform={isZoomFraming ? undefined : composition?.screen.zoomTransform}
+          screenFraming={framingActive ? screenFraming.pose : undefined}
           motionBlurEnabled={Boolean(blurSetting?.enabled && (blurSetting.cursor ?? 0) > 0)}
           motionBlurSamples={cursorMotionBlurSamples}
         />

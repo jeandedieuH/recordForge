@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo } from "react"
+import { useCallback, useEffect, useId, useMemo } from "react"
 import {
   cursorSizeFactor,
   fitCursorPoint,
@@ -9,7 +9,11 @@ import {
   type CursorZoomTransform,
 } from "@recordforge/cursor-core"
 import type { CursorSettings, CursorTelemetryFile } from "@recordforge/contracts"
-import type { CursorMotionBlurSample } from "@recordforge/editor-core"
+import {
+  mapSourcePointThroughFraming,
+  type CursorMotionBlurSample,
+  type ScreenFramingPose,
+} from "@recordforge/editor-core"
 import { CursorMotionBlurCanvas, preloadCursorMotionBitmap } from "./cursor-motion-blur-canvas"
 
 interface CustomCursorOverlayProps {
@@ -25,6 +29,12 @@ interface CustomCursorOverlayProps {
   offsetY?: number
   /** The structured transform used by the video, not a second CSS transform. */
   zoomTransform?: CursorZoomTransform | null
+  /**
+   * Smart fill framing pose (normalized source crop → canvas rect). When set,
+   * the container spans the canvas box and the cursor is mapped through the
+   * framing pose instead of the fitted-video rect.
+   */
+  screenFraming?: ScreenFramingPose | null
   /** Radius for clipping the overlay to the video screen. */
   borderRadius?: number | string
   /** Whether cursor motion blur is enabled (triggers bitmap preloading when cursor rests). */
@@ -53,6 +63,7 @@ export function CustomCursorOverlay({
   offsetX = 0,
   offsetY = 0,
   zoomTransform,
+  screenFraming,
   borderRadius,
   motionBlurEnabled = false,
   motionBlurSamples,
@@ -62,15 +73,33 @@ export function CustomCursorOverlay({
   const spotlightFeatherId = `${spotlightMaskId}-feather`
   const clickGlowId = `${spotlightMaskId}-click`
 
+  // Source-pixel point → container CSS px. Legacy fit uses the fitted video
+  // rect; smart fill maps through the framing pose (container = canvas box).
+  const mapSourceToContainer = useCallback(
+    (point: { x: number; y: number }): { x: number; y: number; scale: number } => {
+      if (screenFraming) {
+        const canvasPoint = mapSourcePointThroughFraming(screenFraming, {
+          x: point.x / Math.max(1, telemetry.sourceWidth),
+          y: point.y / Math.max(1, telemetry.sourceHeight),
+        })
+        const cssPerCanvas = containerWidth / Math.max(1, canvasWidth)
+        return {
+          x: canvasPoint.x * cssPerCanvas,
+          y: canvasPoint.y * cssPerCanvas,
+          scale:
+            ((screenFraming.dest.width / Math.max(1e-9, screenFraming.source.width)) *
+              cssPerCanvas) /
+            Math.max(1, telemetry.sourceWidth),
+        }
+      }
+      return fitSourcePoint(point, telemetry, containerWidth, containerHeight)
+    },
+    [screenFraming, telemetry, containerWidth, containerHeight, canvasWidth],
+  )
+
   const fitted = useMemo(
-    () =>
-      fitSourcePoint(
-        { x: frame.sourceX, y: frame.sourceY },
-        telemetry,
-        containerWidth,
-        containerHeight,
-      ),
-    [frame.sourceX, frame.sourceY, telemetry, containerWidth, containerHeight],
+    () => mapSourceToContainer({ x: frame.sourceX, y: frame.sourceY }),
+    [mapSourceToContainer, frame.sourceX, frame.sourceY],
   )
 
   const zoomed = useMemo(
@@ -87,12 +116,7 @@ export function CustomCursorOverlay({
   const clickEffects = useMemo(
     () =>
       frame.activeClicks.map((click) => {
-        const clickFitted = fitSourcePoint(
-          { x: click.sourceX, y: click.sourceY },
-          telemetry,
-          containerWidth,
-          containerHeight,
-        )
+        const clickFitted = mapSourceToContainer({ x: click.sourceX, y: click.sourceY })
         return {
           ...click,
           fitted: clickFitted,
@@ -106,7 +130,7 @@ export function CustomCursorOverlay({
       }),
     [
       frame.activeClicks,
-      telemetry,
+      mapSourceToContainer,
       containerWidth,
       containerHeight,
       canvasWidth,

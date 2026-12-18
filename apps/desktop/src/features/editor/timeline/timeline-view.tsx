@@ -73,6 +73,7 @@ import {
   computeBackgroundImageLayerStyle,
   getCameraFrame,
   resolveCameraFrame,
+  resolveScreenFraming,
 } from "@recordforge/editor-core"
 import {
   findCursorEventAtTime,
@@ -648,6 +649,32 @@ export function TimelineView({
   // Resolved camera screen slot (clip-level split or a layout-lane side-by-side
   // window). The ref keeps per-tick slot resolution out of React state.
   const screenSlotRef = useRef<ScreenSlotRect | null>(null)
+  // Smart fill (ADR 024): the clip/framing wrappers inside the zoom surface.
+  // PlaybackOverlays writes the framing pose straight to their styles so
+  // cursor-following updates bypass React during playback.
+  const screenClipRef = useRef<HTMLDivElement | null>(null)
+  const screenFramingRef = useRef<HTMLDivElement | null>(null)
+  const screenFramingEngagedRef = useRef(false)
+  const [screenFramingEngaged, setScreenFramingEngaged] = useState(false)
+  const [screenSourceSize, setScreenSourceSize] = useState<{
+    width: number
+    height: number
+  } | null>(null)
+
+  const resolveFramingEngaged = useCallback(
+    (timeMs: number): boolean => {
+      const video = videoRef.current
+      if (!timeline || !video || video.videoWidth <= 0 || video.videoHeight <= 0) return false
+      const framing = resolveScreenFraming({
+        state: timeline,
+        timeMs,
+        sourceSize: { width: video.videoWidth, height: video.videoHeight },
+        cursorEngine,
+      })
+      return framing.mode !== "fit"
+    },
+    [timeline, cursorEngine],
+  )
 
   const updateVideoBounds = useCallback(() => {
     const canvas = canvasRef.current
@@ -673,32 +700,54 @@ export function TimelineView({
 
     const sourceWidth = video && video.videoWidth > 0 ? video.videoWidth : width
     const sourceHeight = video && video.videoHeight > 0 ? video.videoHeight : height
+    if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+      setScreenSourceSize((previous) =>
+        previous?.width === video.videoWidth && previous?.height === video.videoHeight
+          ? previous
+          : { width: video.videoWidth, height: video.videoHeight },
+      )
+    }
     const positionY =
       timeline?.canvas.aspectRatio === "16:9" ? 0.5 : (timeline?.canvas.videoPositionY ?? 0.5)
 
+    // Smart fill engages its framing wrapper (PlaybackOverlays writes the pose
+    // per frame), so the clip/zoom surface spans the whole canvas here.
+    const framingEngaged = resolveFramingEngaged(getPlayheadSnapshot())
+    screenFramingEngagedRef.current = framingEngaged
+    setScreenFramingEngaged(framingEngaged)
+
     const slot = screenSlotRef.current
-    const nextBounds: VideoBounds = {
-      ...(slot
-        ? // Split or layout-lane screen slot — same fit the export applies inside
-          // the resolver's slot rect.
-          fitScreenInSlot({
-            slot,
-            canvasWidth: width,
-            sourceWidth,
-            sourceHeight,
-            canvasScale,
-            positionY,
-          })
-        : fitScreenDefault({
-            canvas: { width, height, padding },
-            sourceWidth,
-            sourceHeight,
-            canvasScale,
-            canvasCssWidth: canvasRect.width,
-            positionY,
-          })),
-      canvasScale,
-    }
+    const nextBounds: VideoBounds = framingEngaged
+      ? {
+          left: 0,
+          top: 0,
+          width: canvasWidth,
+          height: canvasHeight,
+          scale: canvasScale,
+          canvasScale,
+        }
+      : {
+          ...(slot
+            ? // Split or layout-lane screen slot — same fit the export applies inside
+              // the resolver's slot rect.
+              fitScreenInSlot({
+                slot,
+                canvasWidth: width,
+                sourceWidth,
+                sourceHeight,
+                canvasScale,
+                positionY,
+              })
+            : fitScreenDefault({
+                canvas: { width, height, padding },
+                sourceWidth,
+                sourceHeight,
+                canvasScale,
+                canvasCssWidth: canvasRect.width,
+                positionY,
+              })),
+          canvasScale,
+        }
     setVideoBounds((previous) => {
       if (
         previous &&
@@ -719,6 +768,7 @@ export function TimelineView({
     timeline?.canvas.padding,
     timeline?.canvas.aspectRatio,
     timeline?.canvas.videoPositionY,
+    resolveFramingEngaged,
   ])
 
   // When the playhead crosses a camera split boundary or a layout-lane window
@@ -756,8 +806,29 @@ export function TimelineView({
       }
     }
     refreshIfChanged()
-    return subscribeToPlayhead(refreshIfChanged)
-  }, [cameraClips, timeline?.canvas, timeline?.cameraLayouts, updateVideoBounds])
+    // Smart fill turns on/off at camera-lane hidden windows; recompute bounds
+    // when the resolved framing mode flips.
+    const refreshFramingIfChanged = () => {
+      const next = resolveFramingEngaged(getPlayheadSnapshot())
+      if (next !== screenFramingEngagedRef.current) {
+        screenFramingEngagedRef.current = next
+        updateVideoBounds()
+      }
+    }
+    refreshFramingIfChanged()
+    const unsubscribeSlot = subscribeToPlayhead(refreshIfChanged)
+    const unsubscribeFraming = subscribeToPlayhead(refreshFramingIfChanged)
+    return () => {
+      unsubscribeSlot()
+      unsubscribeFraming()
+    }
+  }, [
+    cameraClips,
+    timeline?.canvas,
+    timeline?.cameraLayouts,
+    updateVideoBounds,
+    resolveFramingEngaged,
+  ])
 
   const canvasStyle = useMemo<React.CSSProperties>(() => {
     if (!timeline) return {}
@@ -857,50 +928,65 @@ export function TimelineView({
   const screenVideoSlots =
     mediaUrl && !mediaError ? (
       <div ref={screenSurfaceRef} className="relative size-full" style={{ transformOrigin: "0 0" }}>
-        {([0, 1] as const).map((slot) => (
-          <video
-            key={`${mediaUrl}-${slot}`}
-            ref={screenSlots[slot]}
-            // Same asset-protocol origin fix as the camera slots: keeps the
-            // frames origin-clean for canvas/WebGL samplers (mask shader). Set
-            // before `src` so the resource fetch runs in CORS mode.
-            crossOrigin="anonymous"
-            src={mediaUrl}
-            {...playbackVideoProps}
-            className="absolute inset-0 size-full object-contain cursor-pointer"
-            // Zoom transform is applied imperatively by PlaybackOverlays so
-            // playback frames bypass React. The standby is always muted.
-            muted={isPreviewMuted || activeScreenSlot !== slot}
-            playsInline
-            style={{ visibility: activeScreenSlot === slot ? "visible" : "hidden" }}
-            onError={() => {
-              if (activeScreenSlot !== slot) return
-              setVideoBounds(null)
-              if (isUsingProxy && originalPath) {
-                setUseOriginalMedia(true)
-                setMediaError(false)
-                return
-              }
-              if (!isUsingProxy && proxyPath && !rescueWithProxy) {
-                // Original failed to decode — fall back to the proxy.
-                setRescueWithProxy(true)
-                setMediaError(false)
-                return
-              }
-              setMediaError(true)
-            }}
-            onLoadedMetadata={(event) => {
-              event.currentTarget.muted = isPreviewMuted || activeScreenSlot !== slot
-              if (activeScreenSlot === slot) updateVideoBounds()
-            }}
-            onLoadedData={(event) => {
-              event.currentTarget.muted = isPreviewMuted || activeScreenSlot !== slot
-              if (activeScreenSlot !== slot) return
-              setMediaError(false)
-              updateVideoBounds()
-            }}
-          />
-        ))}
+        {/* Smart fill clips the crop to its destination rect and maps the source
+            through the framing pose; PlaybackOverlays writes both styles per
+            frame. In legacy fit mode these wrappers stay identity. */}
+        <div
+          ref={screenClipRef}
+          className="absolute overflow-hidden"
+          style={{ left: 0, top: 0, width: "100%", height: "100%" }}
+        >
+          <div
+            ref={screenFramingRef}
+            className="absolute inset-0"
+            style={{ transformOrigin: "0 0" }}
+          >
+            {([0, 1] as const).map((slot) => (
+              <video
+                key={`${mediaUrl}-${slot}`}
+                ref={screenSlots[slot]}
+                // Same asset-protocol origin fix as the camera slots: keeps the
+                // frames origin-clean for canvas/WebGL samplers (mask shader). Set
+                // before `src` so the resource fetch runs in CORS mode.
+                crossOrigin="anonymous"
+                src={mediaUrl}
+                {...playbackVideoProps}
+                className="absolute inset-0 size-full object-contain cursor-pointer"
+                // Zoom transform is applied imperatively by PlaybackOverlays so
+                // playback frames bypass React. The standby is always muted.
+                muted={isPreviewMuted || activeScreenSlot !== slot}
+                playsInline
+                style={{ visibility: activeScreenSlot === slot ? "visible" : "hidden" }}
+                onError={() => {
+                  if (activeScreenSlot !== slot) return
+                  setVideoBounds(null)
+                  if (isUsingProxy && originalPath) {
+                    setUseOriginalMedia(true)
+                    setMediaError(false)
+                    return
+                  }
+                  if (!isUsingProxy && proxyPath && !rescueWithProxy) {
+                    // Original failed to decode — fall back to the proxy.
+                    setRescueWithProxy(true)
+                    setMediaError(false)
+                    return
+                  }
+                  setMediaError(true)
+                }}
+                onLoadedMetadata={(event) => {
+                  event.currentTarget.muted = isPreviewMuted || activeScreenSlot !== slot
+                  if (activeScreenSlot === slot) updateVideoBounds()
+                }}
+                onLoadedData={(event) => {
+                  event.currentTarget.muted = isPreviewMuted || activeScreenSlot !== slot
+                  if (activeScreenSlot !== slot) return
+                  setMediaError(false)
+                  updateVideoBounds()
+                }}
+              />
+            ))}
+          </div>
+        </div>
       </div>
     ) : null
 
@@ -2315,6 +2401,7 @@ export function TimelineView({
                   videoPositionY={timeline.canvas.videoPositionY ?? 0.5}
                   onTogglePlay={togglePlay}
                   isPlaying={view.isPlaying}
+                  disabled={screenFramingEngaged}
                   style={screenStyle}
                 >
                   {screenVideoSlots}
@@ -2451,6 +2538,9 @@ export function TimelineView({
                   cursorEngine={cursorEngine}
                   cursorTelemetry={cursorTelemetry}
                   surfaceRef={screenSurfaceRef}
+                  clipRef={screenClipRef}
+                  framingRef={screenFramingRef}
+                  screenSourceSize={screenSourceSize}
                   videoBounds={videoBounds}
                   isZoomFraming={isZoomFraming}
                   selectedZoomSegment={selectedZoomSegment}
