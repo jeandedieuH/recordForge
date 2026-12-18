@@ -5,6 +5,8 @@ import { Button, cn } from "@recordforge/ui"
 import {
   ChevronDown,
   ChevronUp,
+  Eye,
+  Focus,
   LayoutTemplate,
   Monitor,
   Smartphone,
@@ -13,24 +15,30 @@ import {
 } from "lucide-react"
 import { useTimelineStore } from "../../../stores/timeline-store"
 import { ASPECT_RATIO_OPTIONS } from "../panels/layout/aspect-ratio-selector"
+import { useScreenFramingStatus } from "../panels/layout/screen-framing-state"
 
 const PADDING_PRESETS = [0, 24, 48, 64]
 
 interface CanvasToolbarOverlayProps {
   className?: string
+  /** Hold-to-peek: show the full uncropped recording while pressed (or `\` held). */
+  onPeekActiveChange?: (active: boolean) => void
 }
 
 /**
  * Floating on-canvas direct layout toolbar providing 1-click aspect ratio switching,
  * canvas resolution badge, and padding presets directly over the canvas monitor.
  */
-export function CanvasToolbarOverlay({ className }: CanvasToolbarOverlayProps) {
+export function CanvasToolbarOverlay({ className, onPeekActiveChange }: CanvasToolbarOverlayProps) {
   const engine = useTimelineStore((state) => state.engine)
   const draftTimeline = useTimelineStore((state) => state.draftTimeline)
   const timeline = draftTimeline ?? engine?.history.present ?? null
   const execute = useTimelineStore((state) => state.execute)
   const selection = useTimelineStore((state) => state.view.selection)
+  const projectAssets = useTimelineStore((state) => state.project?.assets)
+  const cursorEngine = useTimelineStore((state) => state.cursorEngine)
   const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null)
+  const framingStatus = useScreenFramingStatus(timeline, projectAssets, cursorEngine)
 
   const isOverlaySelected = useMemo(() => {
     if (!selection || selection.kind !== "clip" || !timeline) return false
@@ -74,6 +82,46 @@ export function CanvasToolbarOverlay({ className }: CanvasToolbarOverlayProps) {
   const handleSelectPadding = (padding: number) => {
     execute(createUpdateCanvasCommand({ padding }))
   }
+
+  const showFramingControls = Boolean(
+    framingStatus && (framingStatus.eligible || framingStatus.pinned),
+  )
+  const handleToggleSmartFill = () => {
+    if (!framingStatus) return
+    execute(
+      createUpdateCanvasCommand({
+        screenFraming: {
+          ...framingStatus.settings,
+          mode: framingStatus.checked ? "off" : "on",
+        },
+      }),
+    )
+  }
+  const peekHandlers = onPeekActiveChange
+    ? {
+        onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+          if (event.button !== 0) return
+          event.currentTarget.setPointerCapture?.(event.pointerId)
+          onPeekActiveChange(true)
+        },
+        onPointerUp: () => onPeekActiveChange(false),
+        onPointerCancel: () => onPeekActiveChange(false),
+        onLostPointerCapture: () => onPeekActiveChange(false),
+        onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+          if ((event.key === " " || event.key === "Enter") && !event.repeat) {
+            event.preventDefault()
+            onPeekActiveChange(true)
+          }
+        },
+        onKeyUp: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+          if (event.key === " " || event.key === "Enter") {
+            event.preventDefault()
+            onPeekActiveChange(false)
+          }
+        },
+        onBlur: () => onPeekActiveChange(false),
+      }
+    : {}
 
   const getRatioIcon = (ratio: CanvasAspectRatio) => {
     switch (ratio) {
@@ -164,6 +212,47 @@ export function CanvasToolbarOverlay({ className }: CanvasToolbarOverlayProps) {
           </div>
 
           <div className="h-3 w-px bg-border/80" aria-hidden />
+
+          {/* Smart fill (follow cursor) toggle + hold-to-peek */}
+          {showFramingControls && framingStatus ? (
+            <>
+              <button
+                type="button"
+                aria-pressed={framingStatus.checked}
+                title={
+                  framingStatus.pinned
+                    ? "Smart fill (Follow cursor) is pinned — reset to Auto in the Layout panel"
+                    : "Smart fill (Follow cursor) — fills the canvas and follows the cursor when no camera is on stage"
+                }
+                onClick={handleToggleSmartFill}
+                className={cn(
+                  "flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer",
+                  framingStatus.checked
+                    ? "bg-primary text-primary-foreground shadow-xs font-semibold"
+                    : "text-subtle-foreground hover:bg-surface-hover hover:text-foreground",
+                )}
+              >
+                <Focus className="size-3" aria-hidden />
+                <span>Smart fill</span>
+              </button>
+              {onPeekActiveChange ? (
+                <button
+                  type="button"
+                  title="Hold to show the full recording [\]"
+                  aria-label="Hold to show the full recording"
+                  className="flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-subtle-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                  {...peekHandlers}
+                >
+                  <Eye className="size-3" aria-hidden />
+                  <span>Peek</span>
+                  <span className="font-mono text-[9px] opacity-70" aria-hidden>
+                    \
+                  </span>
+                </button>
+              ) : null}
+              <div className="h-3 w-px bg-border/80" aria-hidden />
+            </>
+          ) : null}
 
           {/* Current Resolution Badge */}
           <span className="font-mono text-[9px] text-muted-foreground px-1">

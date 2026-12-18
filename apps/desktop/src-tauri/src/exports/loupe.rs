@@ -1033,6 +1033,7 @@ mod tests {
 
     fn plan_with(zoom_segments: Vec<RenderPlanZoomSegment>) -> RenderPlan {
         RenderPlan {
+            screen_framing: None,
             project_id: "loupe-test".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),

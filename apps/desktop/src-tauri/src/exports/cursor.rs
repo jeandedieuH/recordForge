@@ -7,6 +7,7 @@ use resvg::tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use resvg::usvg;
 
 use super::camera::{self, ZoomTransformState};
+use super::screen_framing::{ScreenFramingPose, ScreenFramingTrack};
 use super::{RenderPlanZoomSegment, RenderSegment};
 
 // Re-export the canonical cursor settings so the renderer and engine share the
@@ -397,6 +398,35 @@ pub struct CursorRenderer {
     /// Reusable linear premultiplied RGBA accumulation buffer for cursor motion
     /// blur so moving frames avoid per-frame heap allocations.
     blur_accum: Vec<f32>,
+    /// Smart fill framing track (ADR 024): when present, source points map
+    /// through the framing pose (source sub-rect → canvas dest rect) instead of
+    /// the fitted screen rect, matching the canvas-sized framed plate.
+    framing: Option<ScreenFramingTrack>,
+}
+
+/// Screen placement the cursor maps through at one output time.
+#[derive(Debug, Clone)]
+enum CursorScreenPose {
+    /// Legacy fitted screen rect (or a camera-layout / side-by-side window).
+    Fit {
+        clip: ClipRect,
+        fit_scale: f64,
+        rect: (f64, f64, f64, f64),
+    },
+    /// Smart fill: pose destination rect in canvas px + source sub-rect.
+    Framed {
+        clip: ClipRect,
+        pose: ScreenFramingPose,
+    },
+}
+
+impl CursorScreenPose {
+    fn clip(&self) -> ClipRect {
+        match self {
+            CursorScreenPose::Fit { clip, .. } => *clip,
+            CursorScreenPose::Framed { clip, .. } => *clip,
+        }
+    }
 }
 
 impl CursorRenderer {
@@ -413,10 +443,18 @@ impl CursorRenderer {
         transform: &ZoomTransformState,
         source_x: f64,
         source_y: f64,
-        clip: ClipRect,
-        rect: (f64, f64, f64, f64),
-        fit_scale: f64,
+        screen: &CursorScreenPose,
     ) -> (f64, f64, f64) {
+        let (clip, rect, fit_scale) = match screen {
+            CursorScreenPose::Fit {
+                clip,
+                fit_scale,
+                rect,
+            } => (*clip, *rect, *fit_scale),
+            CursorScreenPose::Framed { pose, .. } => {
+                return self.map_source_point_framed(transform, source_x, source_y, pose);
+            }
+        };
         let source_w = self.telemetry_source_w.max(1.0);
         let source_h = self.telemetry_source_h.max(1.0);
 
@@ -473,6 +511,89 @@ impl CursorRenderer {
             rect.1 + surface_y * display_scale_y,
             in_fit_scale * display_scale_x * self.zoompan_out_w / iw.max(1) as f64,
         )
+    }
+
+    /// Smart fill mapping: telemetry source px → normalized source → framing
+    /// pose (dest rect in canvas px) → optional canvas-space zoom crop. The
+    /// framed plate spans the whole canvas, so the zoom input surface is the
+    /// canvas itself.
+    fn map_source_point_framed(
+        &self,
+        transform: &ZoomTransformState,
+        source_x: f64,
+        source_y: f64,
+        pose: &ScreenFramingPose,
+    ) -> (f64, f64, f64) {
+        let source_w = self.telemetry_source_w.max(1.0);
+        let source_h = self.telemetry_source_h.max(1.0);
+        let normalized_x = (source_x / source_w).clamp(0.0, 1.0);
+        let normalized_y = (source_y / source_h).clamp(0.0, 1.0);
+        let frame_width = pose.source.width.max(1e-9);
+        let frame_height = pose.source.height.max(1e-9);
+        let u = (normalized_x - pose.source.x) / frame_width;
+        let v = (normalized_y - pose.source.y) / frame_height;
+        let canvas_x = pose.dest.x + u * pose.dest.width;
+        let canvas_y = pose.dest.y + v * pose.dest.height;
+        // Canvas pixels per telemetry source pixel on the unzoomed framed plate.
+        let plate_scale = (pose.dest.width / frame_width) / source_w;
+
+        // No zoom activity: the framed plate is drawn at its pose destination.
+        if transform.scale <= 1.0001 && transform.progress < 1e-4 {
+            return (canvas_x, canvas_y, plate_scale);
+        }
+
+        let in_w = self.canvas_width as f64;
+        let in_h = self.canvas_height as f64;
+        let (ix, iy, iw, ih) = camera::zoompan_integer_crop(
+            (
+                transform.crop_x,
+                transform.crop_y,
+                transform.crop_w,
+                transform.crop_h,
+            ),
+            in_w,
+            in_h,
+            self.canvas_width as f64,
+            self.canvas_height as f64,
+            1,
+            1,
+        );
+        let px = canvas_x.clamp(0.0, in_w);
+        let py = canvas_y.clamp(0.0, in_h);
+        let surface_x = ((px - ix as f64) + 0.5) * self.zoompan_out_w / iw.max(1) as f64 - 0.5;
+        let surface_y = ((py - iy as f64) + 0.5) * self.zoompan_out_h / ih.max(1) as f64 - 0.5;
+        (
+            surface_x,
+            surface_y,
+            plate_scale * self.zoompan_out_w / iw.max(1) as f64,
+        )
+    }
+
+    /// Unzoomed canvas point for the current placement (framed poses map
+    /// through the pose; fit poses use the fitted rect).
+    fn unzoomed_canvas_point(
+        &self,
+        source_x: f64,
+        source_y: f64,
+        screen: &CursorScreenPose,
+    ) -> (f64, f64) {
+        match screen {
+            CursorScreenPose::Fit { clip, .. } => {
+                self.fit_source_point_in(source_x, source_y, *clip)
+            }
+            CursorScreenPose::Framed { pose, .. } => {
+                let source_w = self.telemetry_source_w.max(1.0);
+                let source_h = self.telemetry_source_h.max(1.0);
+                let normalized_x = (source_x / source_w).clamp(0.0, 1.0);
+                let normalized_y = (source_y / source_h).clamp(0.0, 1.0);
+                let u = (normalized_x - pose.source.x) / pose.source.width.max(1e-9);
+                let v = (normalized_y - pose.source.y) / pose.source.height.max(1e-9);
+                (
+                    pose.dest.x + u * pose.dest.width,
+                    pose.dest.y + v * pose.dest.height,
+                )
+            }
+        }
     }
 
     /// Override the pixel dimensions of the stream entering the zoom stage
@@ -662,22 +783,51 @@ impl CursorRenderer {
             tree_cache: HashMap::new(),
             raster_cache: Vec::new(),
             blur_accum: Vec::new(),
+            framing: None,
         })
     }
 
-    /// Clip rect, fit scale, and float display rect active at an absolute
-    /// output timestamp — falls back to the primary rect outside every
-    /// declared window.
-    fn screen_entry_at(&self, output_ms: f64) -> (ClipRect, f64, (f64, f64, f64, f64)) {
+    /// Bind the smart fill framing track (ADR 024). The framed pass composites
+    /// the screen at canvas resolution, so the zoom stage surface is the whole
+    /// canvas and source points map through the per-frame framing pose.
+    pub(crate) fn set_framing_track(&mut self, track: Option<ScreenFramingTrack>) {
+        if track.is_some() {
+            self.zoompan_out_w = self.canvas_width as f64;
+            self.zoompan_out_h = self.canvas_height as f64;
+            self.zoom_input_w = self.canvas_width as f64;
+            self.zoom_input_h = self.canvas_height as f64;
+        }
+        self.framing = track;
+    }
+
+    /// Screen placement active at an absolute output timestamp — the framing
+    /// pose when a smart fill track is bound, else the layout window / primary
+    /// fitted rect.
+    fn screen_entry_at(&self, output_ms: f64) -> CursorScreenPose {
+        if let Some(track) = &self.framing {
+            let pose = track.pose_at(output_ms);
+            let clip = ClipRect {
+                x: pose.dest.x.round().max(0.0) as u32,
+                y: pose.dest.y.round().max(0.0) as u32,
+                w: pose.dest.width.round().max(1.0) as u32,
+                h: pose.dest.height.round().max(1.0) as u32,
+                border_radius: self.video_screen.border_radius,
+            };
+            return CursorScreenPose::Framed { clip, pose };
+        }
         self.video_screen_windows
             .iter()
             .find(|entry| output_ms >= entry.start_ms && output_ms < entry.end_ms)
-            .map(|entry| (entry.clip, entry.fit_scale, entry.rect))
-            .unwrap_or((
-                self.video_screen,
-                self.base_fit_scale,
-                self.video_screen_rect,
-            ))
+            .map(|entry| CursorScreenPose::Fit {
+                clip: entry.clip,
+                fit_scale: entry.fit_scale,
+                rect: entry.rect,
+            })
+            .unwrap_or(CursorScreenPose::Fit {
+                clip: self.video_screen,
+                fit_scale: self.base_fit_scale,
+                rect: self.video_screen_rect,
+            })
     }
 
     /// Shutter fraction for cursor motion blur, or `None` when blur is off or
@@ -768,9 +918,7 @@ impl CursorRenderer {
         output_ms: f64,
         source_time_ms: f64,
         transform: &ZoomTransformState,
-        clip: ClipRect,
-        rect: (f64, f64, f64, f64),
-        fit_scale: f64,
+        screen: &CursorScreenPose,
         click_scale: f64,
     ) -> Vec<CursorMotionSample> {
         /// Midpoint probes used to measure the curved shutter arc length.
@@ -801,14 +949,8 @@ impl CursorRenderer {
                     let progress = (index as f64 + 0.5) / count.max(1) as f64;
                     let u = -1.0 + 2.0 * progress;
                     let sub_transform = self.subframe_zoom_transform(output_ms, transform, u);
-                    let (x, y, zoom_px_scale) = self.map_source_point(
-                        &sub_transform,
-                        *source_x,
-                        *source_y,
-                        clip,
-                        rect,
-                        fit_scale,
-                    );
+                    let (x, y, zoom_px_scale) =
+                        self.map_source_point(&sub_transform, *source_x, *source_y, screen);
                     CursorMotionSample {
                         x,
                         y,
@@ -963,14 +1105,13 @@ impl CursorRenderer {
         }
 
         let transform = self.resolve_zoom_transform_at(output_ms);
-        let (clip, fit_scale, rect) = self.screen_entry_at(output_ms);
+        let screen = self.screen_entry_at(output_ms);
+        let clip = screen.clip();
         let (x, y, zoom_px_scale) = self.map_source_point(
             &transform,
             cursor_frame.source_x,
             cursor_frame.source_y,
-            clip,
-            rect,
-            fit_scale,
+            &screen,
         );
         // Cursor artwork scales with the quantized zoom (output px per input
         // px), matching what zoompan does to the video.
@@ -982,14 +1123,8 @@ impl CursorRenderer {
 
         if self.settings.click_feedback != "none" {
             for click in &cursor_frame.active_clicks {
-                let (cx, cy, _) = self.map_source_point(
-                    &transform,
-                    click.source_x,
-                    click.source_y,
-                    clip,
-                    rect,
-                    fit_scale,
-                );
+                let (cx, cy, _) =
+                    self.map_source_point(&transform, click.source_x, click.source_y, &screen);
                 self.render_click_feedback(
                     &mut target,
                     cx,
@@ -1012,9 +1147,7 @@ impl CursorRenderer {
             output_ms,
             source_time_ms,
             &transform,
-            clip,
-            rect,
-            fit_scale,
+            &screen,
             cursor_frame.click_scale,
         );
         if poses.is_empty() {
@@ -1057,14 +1190,12 @@ impl CursorRenderer {
     #[cfg(test)]
     fn map_source_at(&self, output_ms: f64, source_x: f64, source_y: f64) -> (f64, f64) {
         let transform = self.resolve_zoom_transform_at(output_ms);
-        let (x, y, _) = self.map_source_point(
-            &transform,
-            source_x,
-            source_y,
-            self.video_screen,
-            self.video_screen_rect,
-            self.base_fit_scale,
-        );
+        let screen = CursorScreenPose::Fit {
+            clip: self.video_screen,
+            fit_scale: self.base_fit_scale,
+            rect: self.video_screen_rect,
+        };
+        let (x, y, _) = self.map_source_point(&transform, source_x, source_y, &screen);
         (x, y)
     }
 
@@ -1087,14 +1218,12 @@ impl CursorRenderer {
             return None;
         }
         let transform = self.resolve_zoom_transform_at(output_ms);
-        let (clip, fit_scale, rect) = self.screen_entry_at(output_ms);
+        let screen = self.screen_entry_at(output_ms);
         let (x, y, _) = self.map_source_point(
             &transform,
             cursor_frame.source_x,
             cursor_frame.source_y,
-            clip,
-            rect,
-            fit_scale,
+            &screen,
         );
         Some((x, y))
     }
@@ -1117,8 +1246,8 @@ impl CursorRenderer {
         if !cursor_frame.visible {
             return None;
         }
-        let (clip, _, _) = self.screen_entry_at(output_ms);
-        Some(self.fit_source_point_in(cursor_frame.source_x, cursor_frame.source_y, clip))
+        let screen = self.screen_entry_at(output_ms);
+        Some(self.unzoomed_canvas_point(cursor_frame.source_x, cursor_frame.source_y, &screen))
     }
 
     /// Focus-spotlight dim: the screen area outside a feathered hole around the
@@ -1263,7 +1392,8 @@ impl CursorRenderer {
         }
 
         let transform = self.resolve_zoom_transform_at(output_ms);
-        let (clip, fit_scale, rect) = self.screen_entry_at(output_ms);
+        let screen = self.screen_entry_at(output_ms);
+        let clip = screen.clip();
         if self.settings.spotlight_mode {
             return Some((
                 clip.x as f64,
@@ -1277,9 +1407,7 @@ impl CursorRenderer {
             &transform,
             cursor_frame.source_x,
             cursor_frame.source_y,
-            clip,
-            rect,
-            fit_scale,
+            &screen,
         );
         let effective_cursor_scale = self.cursor_scale_factor * zoom_px_scale;
         let shape_id = self.resolve_cursor_shape_id(&cursor_frame.shape_id);
@@ -1300,9 +1428,7 @@ impl CursorRenderer {
             output_ms,
             source_time_ms,
             &transform,
-            clip,
-            rect,
-            fit_scale,
+            &screen,
             cursor_frame.click_scale,
         ) {
             let ghost = self.cursor_draw_geometry(&shape_id, pose.x, pose.y, pose.scale);
@@ -1314,14 +1440,8 @@ impl CursorRenderer {
 
         if self.settings.click_feedback != "none" {
             for click in &cursor_frame.active_clicks {
-                let (cx, cy, _) = self.map_source_point(
-                    &transform,
-                    click.source_x,
-                    click.source_y,
-                    clip,
-                    rect,
-                    fit_scale,
-                );
+                let (cx, cy, _) =
+                    self.map_source_point(&transform, click.source_x, click.source_y, &screen);
                 let click_size = self.settings.click_size.max(10.0) * effective_cursor_scale;
                 let radius = click_size / 2.0 * (0.25 + 0.75 * click.expand);
                 // 1px AA + the widest ripple stroke are inside this margin.
@@ -2398,7 +2518,10 @@ fn draw_ring_aa(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exports::RenderCropFloat;
+    use crate::exports::{
+        RenderCropFloat, RenderPlanScreenFraming, RenderPlanScreenFramingKeyframe,
+        RenderPlanScreenFramingWindow,
+    };
 
     #[derive(Debug, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -2554,6 +2677,71 @@ mod tests {
 
         assert!((frame_time_ms - (1_000.0 / 30.0)).abs() < 0.000_001);
         assert!((source_time - (2_000.0 / 30.0)).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn framing_track_maps_source_points_through_the_pose_and_clips_to_the_dest() {
+        let canvas = test_canvas(200, 200, 0);
+        let mut renderer = CursorRenderer::new(
+            CursorSettings::default(),
+            make_v2_telemetry(),
+            &segments(),
+            &canvas,
+        )
+        .expect("cursor renderer");
+        let keyframe = |time_ms: u64| RenderPlanScreenFramingKeyframe {
+            time_ms,
+            source_x: 0.25,
+            source_y: 0.0,
+            source_width: 0.5,
+            source_height: 1.0,
+            dest_x: 20.0,
+            dest_y: 30.0,
+            dest_width: 100.0,
+            dest_height: 110.0,
+        };
+        let framing = RenderPlanScreenFraming {
+            windows: vec![RenderPlanScreenFramingWindow {
+                start_ms: 0,
+                end_ms: 400,
+                mode: "fill".into(),
+                keyframes: vec![keyframe(0), keyframe(400)],
+            }],
+        };
+        renderer.set_framing_track(Some(ScreenFramingTrack {
+            framing,
+            fit_rect: (0.0, 0.0, 200.0, 200.0),
+        }));
+        let transform = renderer.resolve_zoom_transform_at(100.0);
+        let screen = renderer.screen_entry_at(100.0);
+        match &screen {
+            CursorScreenPose::Framed { clip, .. } => {
+                assert_eq!((clip.x, clip.y, clip.w, clip.h), (20, 30, 100, 110));
+            }
+            CursorScreenPose::Fit { .. } => panic!("expected a framed cursor screen"),
+        }
+        let (x, y, scale) = renderer.map_source_point(&transform, 10.0, 20.0, &screen);
+        // u = (0.10 - 0.25) / 0.5 = -0.3 → x = 20 - 30 = -10; v = 0.20 → y = 30 + 22 = 52.
+        assert!((x - (-10.0)).abs() < 1e-6);
+        assert!((y - 52.0).abs() < 1e-6);
+        // 100 canvas px / (0.5 crop · 100 telemetry px) = 2 px per source px.
+        assert!((scale - 2.0).abs() < 1e-6);
+
+        // Outside the framing window the track falls back to the fit pose
+        // (whole source → fit rect), still mapped through the framed path
+        // because the pass renders every frame through the framing chain.
+        let fit_screen = renderer.screen_entry_at(500.0);
+        match &fit_screen {
+            CursorScreenPose::Framed { clip, pose } => {
+                assert_eq!((clip.x, clip.y, clip.w, clip.h), (0, 0, 200, 200));
+                assert_eq!(pose.source.width, 1.0);
+            }
+            CursorScreenPose::Fit { .. } => panic!("expected the fit pose fallback"),
+        }
+        let (fx, fy, fscale) = renderer.map_source_point(&transform, 10.0, 20.0, &fit_screen);
+        assert!((fx - 20.0).abs() < 1e-6);
+        assert!((fy - 40.0).abs() < 1e-6);
+        assert!((fscale - 2.0).abs() < 1e-6);
     }
 
     fn test_canvas(width: u32, height: u32, padding: u32) -> RenderCanvas {
@@ -3886,6 +4074,7 @@ mod tests {
             motion_plan: None,
         };
         let plan = crate::exports::RenderPlan {
+            screen_framing: None,
             zoom_segments: vec![zoom.clone()],
             keystrokes: Vec::new(),
             keystroke_platform: "unknown".into(),
@@ -4008,6 +4197,7 @@ mod tests {
 
     fn tests_plan() -> crate::exports::RenderPlan {
         crate::exports::RenderPlan {
+            screen_framing: None,
             project_id: "cursor-reg-test".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),

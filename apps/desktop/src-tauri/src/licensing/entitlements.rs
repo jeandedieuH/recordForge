@@ -282,6 +282,7 @@ mod tests {
 
     fn plan_with_canvas(width: u32, height: u32) -> RenderPlan {
         RenderPlan {
+            screen_framing: None,
             project_id: "p".to_string(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),

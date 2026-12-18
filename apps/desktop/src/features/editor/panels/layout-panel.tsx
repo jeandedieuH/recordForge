@@ -41,6 +41,8 @@ import { BorderControls } from "./layout/border-controls"
 import { EffectsControls } from "./layout/effects-controls"
 import { CameraLayoutsCard } from "./layout/camera-layouts-card"
 import { LooksCard } from "./layout/looks-card"
+import { ScreenFramingCard } from "./layout/screen-framing-card"
+import { useScreenFramingStatus } from "./layout/screen-framing-state"
 
 const PADDING_PRESETS = [0, 24, 48, 64, 96]
 const RADIUS_PRESETS = [
@@ -57,6 +59,10 @@ export function LayoutPanel() {
   const isPro = useLicenseStore((state) => state.status.tier === "pro")
   const openUpgradeDialog = useLicenseStore((state) => state.openUpgradeDialog)
   const isLoading = useTimelineStore((state) => state.isLoading)
+  const projectAssets = useTimelineStore((state) => state.project?.assets)
+  const cursorEngine = useTimelineStore((state) => state.cursorEngine)
+  // Smart fill retires the manual Y-position control while it holds the frame.
+  const framingStatus = useScreenFramingStatus(timeline ?? null, projectAssets, cursorEngine)
 
   const currentBackground = timeline?.canvas.background ?? DEFAULT_CANVAS_BACKGROUND
   const detectedKind = getBackgroundKind(currentBackground)
@@ -143,7 +149,9 @@ export function LayoutPanel() {
     execute(createUpdateCanvasCommand({ width: size.width, height: size.height }))
   }
 
-  const isCustomYRatio = canvas.aspectRatio && canvas.aspectRatio !== "16:9"
+  const framingActive = framingStatus?.active ?? false
+  const isCustomYRatio =
+    Boolean(canvas.aspectRatio && canvas.aspectRatio !== "16:9") && !framingActive
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3 pr-2">
@@ -177,6 +185,10 @@ export function LayoutPanel() {
           onProSelect={() => openUpgradeDialog(["custom-aspect-ratio"])}
         />
       </div>
+
+      {/* Smart fill (ADR 024): fills the slot and follows the cursor when the
+          fitted recording would letterbox and no camera is on stage. */}
+      <ScreenFramingCard />
 
       {/* Output resolution tier — 1440p/2160p canvases are Pro (exports over
           1080p are gated); the command engine keeps the smart-layout

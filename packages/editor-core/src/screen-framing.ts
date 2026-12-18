@@ -2,6 +2,7 @@ import {
   defaultScreenFramingSettings,
   type CameraLayoutKind,
   type RenderPlanScreenFraming,
+  type RenderPlanScreenFramingKeyframe,
   type ScreenFramingSettings,
   type TimelineState,
 } from "@recordforge/contracts"
@@ -1491,30 +1492,84 @@ export function overlapsSmartFillWindow(
   return windows.some((window) => window.startMs < endMs && window.endMs > startMs)
 }
 
+function flattenScreenFramingKeyframe(
+  timeMs: number,
+  pose: ScreenFramingPose,
+): RenderPlanScreenFramingKeyframe {
+  return {
+    timeMs,
+    sourceX: pose.source.x,
+    sourceY: pose.source.y,
+    sourceWidth: pose.source.width,
+    sourceHeight: pose.source.height,
+    destX: pose.dest.x,
+    destY: pose.dest.y,
+    destWidth: pose.dest.width,
+    destHeight: pose.dest.height,
+  }
+}
+
 /**
  * Convert the resolver's nested poses into the flattened render-plan shape.
+ * With `range`, windows are clipped to the export range and keyframe times are
+ * shifted to range-relative output time (same convention as zoom segments).
  * Returns undefined when there is nothing to fill (legacy fit path).
  */
 export function toRenderPlanScreenFraming(
   plan: ScreenFramingPlan,
+  options: { range?: { startMs: number; endMs: number } } = {},
 ): RenderPlanScreenFraming | undefined {
   if (plan.windows.length === 0) return undefined
-  return {
-    windows: plan.windows.map((window) => ({
-      startMs: window.startMs,
-      endMs: window.endMs,
-      mode: window.mode,
-      keyframes: window.keyframes.map((keyframe) => ({
-        timeMs: keyframe.timeMs,
-        sourceX: keyframe.source.x,
-        sourceY: keyframe.source.y,
-        sourceWidth: keyframe.source.width,
-        sourceHeight: keyframe.source.height,
-        destX: keyframe.dest.x,
-        destY: keyframe.dest.y,
-        destWidth: keyframe.dest.width,
-        destHeight: keyframe.dest.height,
+  const range = options.range
+  if (!range) {
+    return {
+      windows: plan.windows.map((window) => ({
+        startMs: window.startMs,
+        endMs: window.endMs,
+        mode: window.mode,
+        keyframes: window.keyframes.map((keyframe) =>
+          flattenScreenFramingKeyframe(keyframe.timeMs, keyframe),
+        ),
       })),
-    })),
+    }
   }
+  const rangeStart = Math.round(range.startMs)
+  const rangeEnd = Math.round(range.endMs)
+  if (rangeEnd <= rangeStart) return undefined
+  const windows: RenderPlanScreenFraming["windows"] = []
+  for (const window of plan.windows) {
+    const start = Math.max(window.startMs, rangeStart)
+    const end = Math.min(window.endMs, rangeEnd)
+    if (end - start < 1) continue
+    const startPose = evaluateScreenFramingWindow(window, start)
+    const endPose = evaluateScreenFramingWindow(window, end)
+    if (!startPose || !endPose) continue
+    const keyframes: RenderPlanScreenFramingKeyframe[] = []
+    const push = (timeMs: number, pose: ScreenFramingPose) => {
+      const keyframe = flattenScreenFramingKeyframe(timeMs - rangeStart, pose)
+      const previous = keyframes[keyframes.length - 1]
+      if (previous && keyframe.timeMs === previous.timeMs) {
+        keyframes[keyframes.length - 1] = keyframe
+      } else if (!previous || keyframe.timeMs > previous.timeMs) {
+        keyframes.push(keyframe)
+      }
+    }
+    push(start, startPose)
+    for (const keyframe of window.keyframes) {
+      if (keyframe.timeMs > start && keyframe.timeMs < end) {
+        push(keyframe.timeMs, { source: keyframe.source, dest: keyframe.dest })
+      }
+    }
+    push(end, endPose)
+    const first = keyframes[0]
+    const last = keyframes[keyframes.length - 1]
+    if (!first || !last || keyframes.length < 2 || last.timeMs <= first.timeMs) continue
+    windows.push({
+      startMs: first.timeMs,
+      endMs: last.timeMs,
+      mode: window.mode,
+      keyframes,
+    })
+  }
+  return windows.length > 0 ? { windows } : undefined
 }

@@ -241,6 +241,63 @@ pub(crate) fn effect_support(
             }
         }
 
+        // Smart fill (ADR 024): the compatibility graph renders fit gaps, lane
+        // transitions and split-slot fills by compositing the framed screen per
+        // frame, so the static rounded-corner mask / border plate is dropped on
+        // those "mixed" passes.
+        if let Some(framing) = plan.screen_framing.as_ref() {
+            let canvas = plan.canvas.as_ref();
+            let (canvas_w, canvas_h) = canvas
+                .map(|canvas| (canvas.width as f64, canvas.height as f64))
+                .unwrap_or((0.0, 0.0));
+            let mixed = framing.windows.iter().any(|window| {
+                window.mode == "transition"
+                    || window.keyframes.iter().any(|keyframe| {
+                        keyframe.dest_x.abs() > 0.5
+                            || keyframe.dest_y.abs() > 0.5
+                            || (keyframe.dest_width - canvas_w).abs() > 0.5
+                            || (keyframe.dest_height - canvas_h).abs() > 0.5
+                    })
+            });
+            let has_frame_chrome = canvas.is_some_and(|canvas| {
+                canvas.border_radius > 0 || canvas.border_width.is_some_and(|width| width > 0.0)
+            });
+            if mixed && has_frame_chrome {
+                downgrades.push(EffectDowngrade {
+                    effect: "smart-fill-frame".into(),
+                    reason: "Smart-fill transitions and split-slot fills render without the rounded canvas frame and border on this renderer"
+                        .into(),
+                });
+            }
+            // A camera layout that animates the screen slot (or a visible
+            // side-by-side camera) makes the pass fall back to the legacy fit
+            // placement on the compatibility renderer.
+            let has_side_by_side = plan.overlays.iter().any(super::overlay_is_side_by_side);
+            if let Some(canvas) = canvas {
+                if screen_rect_varies(plan, canvas) || has_side_by_side {
+                    downgrades.push(EffectDowngrade {
+                        effect: "smart-fill-layout".into(),
+                        reason: "Smart fill is not applied where a camera layout or side-by-side slot moves the screen on this renderer"
+                            .into(),
+                    });
+                }
+            }
+            // A mixed framing pass renders without a fixed plate for the Glass
+            // Loupe to sample, so those scenes keep the fitted layout.
+            if mixed
+                && plan
+                    .zoom_segments
+                    .iter()
+                    .any(|segment| segment.enabled && super::camera::segment_is_loupe(segment))
+            {
+                downgrades.push(EffectDowngrade {
+                    effect: "smart-fill-loupe".into(),
+                    reason: "Smart fill falls back to the fitted layout while a Glass Loupe is on screen on this renderer"
+                        .into(),
+                });
+            }
+        }
+
         // Zoom clarity (M2 #3). The compatibility graph zooms the fitted
         // canvas-resolution stream, so a zoom still magnifies an upscaled plane;
         // sharpening is a mild luma unsharp instead of the RCAS-style pass, and
@@ -495,6 +552,13 @@ pub(crate) fn plan_limitations(
     // is still worth catching before a device is created.
     if plan.segments.is_empty() {
         reasons.push("timeline has no video segments".into());
+    }
+
+    // Smart fill (ADR 024): the compatibility renderer consumes the plan's
+    // framing windows; the GPU compositor does not sample them yet, so keep
+    // these plans on the renderer that actually renders the fill.
+    if plan.screen_framing.is_some() {
+        reasons.push("smart fill screen framing is not on the GPU compositor yet".into());
     }
 
     reasons
@@ -1461,6 +1525,7 @@ fn build_overlay_runtime(
         frame.rect,
         screen_windows,
         shared,
+        None,
     )?;
     if let Some((detail_w, detail_h)) = detail_content_size {
         for (_, _, renderer) in &mut renderers {
@@ -2182,6 +2247,7 @@ mod tests {
 
     fn plan_with_canvas(canvas: RenderCanvas) -> RenderPlan {
         RenderPlan {
+            screen_framing: None,
             project_id: "project-1".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),

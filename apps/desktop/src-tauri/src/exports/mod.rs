@@ -25,6 +25,7 @@ mod encoding;
 mod gpu;
 mod keystrokes;
 mod loupe;
+mod screen_framing;
 mod zoom_detail;
 
 #[allow(unused_imports)]
@@ -531,6 +532,10 @@ pub struct RenderPlan {
     /// Camera layout lane (#5): per-frame camera/screen poses.
     #[serde(default)]
     pub camera_layouts: Vec<RenderPlanCameraLayout>,
+    /// Smart fill screen framing (ADR 024): source→canvas pose keyframes.
+    /// Absent = legacy fit placement.
+    #[serde(default)]
+    pub screen_framing: Option<RenderPlanScreenFraming>,
     /// Middle-band draw order (#13/#14, F4).
     #[serde(default)]
     pub layer_order: Vec<RenderPlanLayerEntry>,
@@ -780,6 +785,42 @@ pub struct RenderPlanCameraLayout {
     /// `silence` marks hide-during-silence segments (#4d, Pro).
     #[serde(default)]
     pub source: Option<String>,
+}
+
+/// Smart fill screen framing (ADR 024): sampled source→canvas poses. Gaps
+/// between windows fall back to the legacy fit/slot placement; preview and
+/// both renderers interpolate linearly between keyframes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenderPlanScreenFraming {
+    pub windows: Vec<RenderPlanScreenFramingWindow>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenderPlanScreenFramingWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// `fill` holds the cover crop; `transition` blends between fit and fill
+    /// (camera-lane hide transitions).
+    pub mode: String,
+    pub keyframes: Vec<RenderPlanScreenFramingKeyframe>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenderPlanScreenFramingKeyframe {
+    pub time_ms: u64,
+    /// Source sub-rect shown, normalized to [0, 1]² of the screen recording.
+    pub source_x: f64,
+    pub source_y: f64,
+    pub source_width: f64,
+    pub source_height: f64,
+    /// Canvas-space destination rect the source sub-rect is drawn into.
+    pub dest_x: f64,
+    pub dest_y: f64,
+    pub dest_width: f64,
+    pub dest_height: f64,
 }
 
 /// One entry in the middle-band draw order (F3/F4).
@@ -2693,6 +2734,59 @@ fn render_composition_window(
     let win_start_ms = window.start_ms();
     let win_end_ms = window.end_ms();
 
+    // Smart fill (ADR 024): the compatibility renderer consumes the plan's
+    // framing windows for passes with a static base screen geometry. Uniform
+    // full-canvas fill passes render on a canvas-sized framed plate and reuse
+    // the existing full-frame branches; mixed passes (fit gaps, lane
+    // transitions, split-slot fills) compose the framed screen per frame onto
+    // the background.
+    let loupe_in_window = loupe::loupe_segments(&plan.zoom_segments)
+        .iter()
+        .any(|segment| {
+            (segment.end_ms as f64) > win_start_ms && (segment.start_ms as f64) < win_end_ms
+        });
+    let framing_overlaps_pass = plan.screen_framing.as_ref().is_some_and(|framing| {
+        framing.windows.iter().any(|window| {
+            (window.end_ms as f64) > win_start_ms && (window.start_ms as f64) < win_end_ms
+        })
+    });
+    let mut framing_track =
+        if framing_overlaps_pass && screen_source.is_some() && !layout_varies && !is_side_by_side {
+            plan.screen_framing
+                .as_ref()
+                .map(|framing| screen_framing::ScreenFramingTrack {
+                    framing: framing.clone(),
+                    fit_rect: full_screen_rect,
+                })
+        } else {
+            None
+        };
+    let framing_uniform_fill = framing_track.as_ref().is_some_and(|track| {
+        (0..window.frame_count).all(|frame| {
+            let time_ms = cursor::frame_time_ms(window.first_frame + frame, canvas.fps.max(1));
+            track.pose_covers_canvas(
+                &track.pose_at(time_ms),
+                canvas.width as f64,
+                canvas.height as f64,
+            )
+        })
+    });
+    let mut framing_mixed = framing_track.is_some() && !framing_uniform_fill;
+    // The compat loupe samples the fitted screen plate; a mixed framing pass
+    // has no fixed plate to sample, so fall back to the legacy fit there.
+    if framing_mixed && loupe_in_window {
+        framing_track = None;
+        framing_mixed = false;
+    }
+    // Uniform full-canvas fill: the framed plate spans the canvas, so every
+    // downstream stage sees a canvas-sized screen rect.
+    let (screen_x, screen_y, screen_w, screen_h) = if framing_uniform_fill {
+        (0.0, 0.0, canvas.width as f64, canvas.height as f64)
+    } else {
+        (screen_x, screen_y, screen_w, screen_h)
+    };
+    let base_rect = (screen_x, screen_y, screen_w, screen_h);
+
     // Per-pass source planning: each intersecting segment becomes a
     // `SourceRequest` already cut to the window, and `plan_segment_inputs`
     // coalesces forward-adjacent requests on the same asset into one
@@ -3013,34 +3107,35 @@ fn render_composition_window(
 
     // Plates are cached across the export's passes: the file is generated
     // once and the same path is reused as an input in every chunk pass.
-    let covers_canvas = background_plate_unneeded(
-        plan,
-        canvas,
-        (screen_x, screen_y, screen_w, screen_h),
-        is_side_by_side,
-        layout_varies,
-    );
+    // A mixed framing pass composites onto the whole canvas (its destination
+    // moves between the fit rect and the fill slot), so its background plate —
+    // including a baked canvas shadow — spans the canvas.
+    let bg_rect = if framing_mixed {
+        (0.0, 0.0, canvas.width as f64, canvas.height as f64)
+    } else {
+        (screen_x, screen_y, screen_w, screen_h)
+    };
+    let covers_canvas =
+        background_plate_unneeded(plan, canvas, bg_rect, is_side_by_side, layout_varies);
     let bg_image_path = if covers_canvas {
         None
     } else {
         let bg_key = format!(
             "bg:{}:{}:{}:{}",
-            screen_x.round() as i64,
-            screen_y.round() as i64,
-            screen_w.round() as i64,
-            screen_h.round() as i64
+            bg_rect.0.round() as i64,
+            bg_rect.1.round() as i64,
+            bg_rect.2.round() as i64,
+            bg_rect.3.round() as i64
         );
         shared.plates.get_or_create(&bg_key, || {
-            Ok(prepare_canvas_background_plate(
-                canvas,
-                (screen_x, screen_y, screen_w, screen_h),
-                asset_paths,
-                resource_dir,
+            Ok(
+                prepare_canvas_background_plate(canvas, bg_rect, asset_paths, resource_dir).map(
+                    |path| {
+                        let owned = is_owned_bg_plate(&path);
+                        (path, owned)
+                    },
+                ),
             )
-            .map(|path| {
-                let owned = is_owned_bg_plate(&path);
-                (path, owned)
-            }))
         })?
     };
     // A baked canvas shadow tracks the video rect; when the rect moves with
@@ -3149,6 +3244,7 @@ fn render_composition_window(
     let corner_patches = if corner_patches_enabled()
         && canvas.border_radius > 0
         && !layout_varies
+        && !framing_mixed
         && !window_has_gap
     {
         let key = format!(
@@ -3182,7 +3278,8 @@ fn render_composition_window(
     } else {
         None
     };
-    let canvas_mask_idx = if canvas.border_radius > 0 && corner_patches.is_none() {
+    let canvas_mask_idx = if canvas.border_radius > 0 && corner_patches.is_none() && !framing_mixed
+    {
         let radius = (canvas.border_radius as f32)
             .min(screen_w as f32 / 2.0)
             .min(screen_h as f32 / 2.0);
@@ -3225,7 +3322,7 @@ fn render_composition_window(
     // static plate cannot follow; those plans render the ring on the GPU
     // compositor and report the drop through `effect_support` (ADR 020).
     let screen_border_idx = match canvas.border_width.filter(|width| *width > 0.0) {
-        Some(border_width) if !layout_varies => {
+        Some(border_width) if !layout_varies && !framing_mixed => {
             let plate_w = screen_w.round().max(1.0) as u32;
             let plate_h = screen_h.round().max(1.0) as u32;
             let radius = (canvas.border_radius as f32)
@@ -3440,26 +3537,25 @@ fn render_composition_window(
         window.first_frame,
         window.frame_count,
     );
-    // Glass Loupe (M2 #2) on the compatibility renderer: any loupe segment
-    // covering this pass triggers the lens composite below — the frame zoom
-    // ignores loupe segments entirely (`window_needs_zoom` filters them).
-    let loupe_in_window = loupe::loupe_segments(&plan.zoom_segments)
-        .iter()
-        .any(|segment| {
-            (segment.end_ms as f64) > win_start_ms && (segment.start_ms as f64) < win_end_ms
-        });
     let can_pad_canvas = bg_input_index.is_none()
         && canvas.border_radius == 0
         && !canvas.shadow
         && !is_side_by_side
         && !layout_varies
+        && !framing_mixed
         && canvas.background_dim.unwrap_or(0.0) <= 0.0;
     let can_direct_pad = can_pad_canvas && !has_zoom;
 
+    // Framing passes decode the screen at native resolution: the framing crop
+    // stage turns it into the canvas-sized framed plate.
+    let framed_source_mode = framing_uniform_fill || framing_mixed;
+    let source_dims = screen_source.unwrap_or((canvas.width, canvas.height));
     // When direct padding is enabled, each segment is scaled to screen dimensions
     // and padded directly onto the full canvas at (screen_x, screen_y), avoiding
     // synthetic background generation, cropping, and software overlay blending.
-    let (target_seg_w, target_seg_h) = if can_direct_pad {
+    let (target_seg_w, target_seg_h) = if framed_source_mode {
+        source_dims
+    } else if can_direct_pad {
         (canvas.width, canvas.height)
     } else {
         (screen_w.round() as u32, screen_h.round() as u32)
@@ -3571,7 +3667,14 @@ fn render_composition_window(
         // scale runs per source frame at full canvas resolution and defaults
         // to a single swscale thread; `threads=auto` slices it across cores —
         // measured +7% export throughput on 1080p60 with the pinned FFmpeg.
-        if can_direct_pad {
+        if framed_source_mode {
+            // Smart fill: keep the native-resolution source through the
+            // concat; the framing stage crops and scales it per frame.
+            filter.push_str(&format!(
+                ",fps={},setsar=1,tpad=stop_mode=clone:stop_duration={segment_duration},tpad=stop_mode=add:stop_duration={segment_duration}:color={pad_color},trim=end_frame={frames},setpts=PTS-STARTPTS[{label}]",
+                canvas.fps,
+            ));
+        } else if can_direct_pad {
             filter.push_str(&format!(
                 ",scale={screen_w:.0}:{screen_h:.0}:force_original_aspect_ratio=decrease:force_divisible_by=2:threads=auto,pad={canvas_w}:{canvas_h}:{screen_x:.0}:{screen_y:.0}:color={pad_color},fps={},setsar=1,tpad=stop_mode=clone:stop_duration={segment_duration},tpad=stop_mode=add:stop_duration={segment_duration}:color={pad_color},trim=end_frame={frames},setpts=PTS-STARTPTS[{label}]",
                 canvas.fps,
@@ -3617,6 +3720,39 @@ fn render_composition_window(
             video_labels.len()
         ));
         format!("[{label}]")
+    };
+
+    // Framing passes decode at native resolution; re-grid the concat onto a
+    // clean pass-local frame grid (timebase 1/fps, PTS = frame index) so framing
+    // crop commands and expressions evaluate at exact frame times.
+    let video_input = if framed_source_mode {
+        filters.push(format!(
+            "{video_input}settb=1/{},setpts=N[framing_src_grid]",
+            canvas.fps.max(1)
+        ));
+        "[framing_src_grid]".to_string()
+    } else {
+        video_input
+    };
+
+    // Uniform full-canvas fill: crop each frame to its framing source rect
+    // (sendcmd follows the cursor) and scale to the canvas. The result is a
+    // canvas-sized, pass-local plate — exactly what the canvas branches expect
+    // before their timestamp pinning.
+    let video_input = if framing_uniform_fill {
+        let track = framing_track.as_ref().expect("framing track");
+        push_framing_uniform_fill_stage(
+            &mut filters,
+            &video_input,
+            canvas,
+            window,
+            track,
+            source_dims,
+            project_id,
+            &mut temp_mask_guards,
+        )?
+    } else {
+        video_input
     };
 
     // The Glass Loupe samples the *fitted* screen plate — the same stream the
@@ -3673,7 +3809,26 @@ fn render_composition_window(
     } else {
         None
     };
-    if can_direct_pad {
+    if framing_mixed {
+        let track = framing_track.as_ref().expect("framing track");
+        push_framing_mixed_stage(
+            &mut filters,
+            &video_input,
+            plan,
+            canvas,
+            window,
+            track,
+            source_dims,
+            has_zoom,
+            &abs_pts,
+            &plan_duration,
+            zoom_sharpening.as_deref(),
+            bg_input_index,
+            &background,
+            project_id,
+            &mut temp_mask_guards,
+        )?;
+    } else if can_direct_pad {
         filters.push(format!(
             "{video_input}tpad=stop_mode=clone:stop_duration={plan_duration},tpad=stop_mode=add:stop_duration={plan_duration}:color=black,trim=duration={plan_duration},setpts=PTS-STARTPTS{abs_pts},setsar=1[{base_label}]"
         ));
@@ -3980,14 +4135,22 @@ fn render_composition_window(
         }
         Some(windows)
     };
+    // Smart fill renders the screen on a canvas-sized framed plate, so the
+    // cursor maps through the framing pose (attached to each renderer below).
+    let cursor_screen_rect = if framing_track.is_some() {
+        (0.0, 0.0, canvas.width as f64, canvas.height as f64)
+    } else {
+        (screen_x, screen_y, screen_w, screen_h)
+    };
     let mut cursor_renderers = build_cursor_renderers(
         plan,
         project_id,
         asset_paths,
         canvas,
-        (screen_x, screen_y, screen_w, screen_h),
+        cursor_screen_rect,
         cursor_screen_windows.clone(),
         shared,
+        framing_track.clone(),
     )?;
     // Renderers whose window never intersects this pass can never produce a
     // visible frame; dropping them lets a cursor-free chunk skip the plate
@@ -4044,7 +4207,7 @@ fn render_composition_window(
     // The lens plate samples the fitted screen stream (`loupe_src`) — plate
     // dims follow the layout branch: a direct-pad pass ships the whole canvas,
     // the other branches ship the screen rect the stream was fitted to.
-    let (loupe_plate, loupe_origin) = if can_direct_pad {
+    let (loupe_plate, loupe_origin) = if can_direct_pad || framing_uniform_fill {
         ((canvas.width, canvas.height), (0.0, 0.0))
     } else {
         ((target_seg_w, target_seg_h), (screen_x, screen_y))
@@ -4084,7 +4247,7 @@ fn render_composition_window(
             plan,
             settings,
             asset_paths,
-            (screen_x, screen_y, screen_w, screen_h),
+            cursor_screen_rect,
             shared,
             window.first_frame,
             window.frame_count,
@@ -6800,6 +6963,7 @@ fn render_timeline_chunked(
 /// Build one cursor renderer per enabled effect. Renderers are pure functions
 /// of the output timestamp and the plan — they never read rendered video, which
 /// is what allows the cursor layer to be composited in the same FFmpeg pass.
+#[allow(clippy::too_many_arguments)]
 fn build_cursor_renderers(
     plan: &RenderPlan,
     project_id: &str,
@@ -6808,6 +6972,7 @@ fn build_cursor_renderers(
     screen_rect: (f64, f64, f64, f64),
     screen_windows: Option<Vec<cursor::ScreenRectWindow>>,
     shared: &CompositionShared,
+    framing: Option<screen_framing::ScreenFramingTrack>,
 ) -> Result<Vec<(u64, u64, cursor::CursorRenderer)>> {
     let mut renderers = Vec::new();
     let mut requested = 0usize;
@@ -6836,7 +7001,7 @@ fn build_cursor_renderers(
             continue;
         }
         let settings = cursor_settings_for_effect(&canvas.cursor_settings, effect);
-        let renderer = cursor::CursorRenderer::new_with_engine(
+        let mut renderer = cursor::CursorRenderer::new_with_engine(
             settings,
             engine,
             &plan.segments,
@@ -6846,6 +7011,7 @@ fn build_cursor_renderers(
             screen_windows.clone(),
         )
         .map_err(|error| InternalError::Media(format!("prepare cursor overlay: {error}")))?;
+        renderer.set_framing_track(framing.clone());
         renderers.push((effect.start_ms, effect.end_ms, renderer));
     }
     if renderers.is_empty() && requested > 0 {
@@ -7176,6 +7342,216 @@ fn compat_zoom_sharpening(canvas: &cursor::RenderCanvas) -> Option<String> {
         Some("strong") => Some("unsharp=5:5:1.1:5:5".into()),
         _ => Some("unsharp=5:5:0.6:5:5".into()),
     }
+}
+
+/// Dense framing pose timelines are capped before they become FFmpeg `if()`
+/// expression trees (same budget as the camera-layout expressions).
+const FRAMING_EXPR_MAX_POINTS: usize = 96;
+
+/// `sendcmd` lines moving the named framing `crop@sf` filter to a new
+/// even-aligned source rect (w/h are only settable through runtime commands).
+/// The target must be the full filter spec `crop@sf`, and the `sendcmd` filter
+/// sits *before* the crop in the chain so a command lands on the frame whose
+/// PTS it precedes (verified against the pinned FFmpeg 9.0.1 sidecar).
+fn framing_crop_sendcmd_line(time_s: f64, rect: (u32, u32, u32, u32)) -> String {
+    let (x, y, w, h) = rect;
+    format!(
+        "{time_s:.6} crop@sf w {w};\n{time_s:.6} crop@sf h {h};\n{time_s:.6} crop@sf x {x};\n{time_s:.6} crop@sf y {y};\n"
+    )
+}
+
+fn write_framing_sendcmd(
+    project_id: &str,
+    script: &str,
+    temp_guards: &mut Vec<TempMaskFile>,
+) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!(
+        "rf-sendcmd-framing-{}-{}.txt",
+        project_id,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, script.as_bytes())
+        .map_err(|error| InternalError::Storage(format!("write framing crop script: {error}")))?;
+    temp_guards.push(TempMaskFile(path.clone()));
+    Ok(path)
+}
+
+/// Smart fill uniform full-canvas fill stage (ADR 024): crop the native-
+/// resolution source stream to the per-frame framing source rect (even-aligned
+/// integers pushed through a `sendcmd` script when the crop moves) and scale to
+/// the canvas. The `[framed_plate]` output keeps the pass-local frame grid.
+#[allow(clippy::too_many_arguments)]
+fn push_framing_uniform_fill_stage(
+    filters: &mut Vec<String>,
+    input_label: &str,
+    canvas: &cursor::RenderCanvas,
+    window: &CompositionWindow,
+    track: &screen_framing::ScreenFramingTrack,
+    source_dims: (u32, u32),
+    project_id: &str,
+    temp_guards: &mut Vec<TempMaskFile>,
+) -> Result<String> {
+    let fps = canvas.fps.max(1);
+    let crop_at = |frame: u64| -> (u32, u32, u32, u32) {
+        let time_ms = cursor::frame_time_ms(window.first_frame + frame, fps);
+        screen_framing::framing_source_crop_px(&track.pose_at(time_ms), source_dims)
+    };
+    let first = crop_at(0);
+    let mut script = String::new();
+    let mut previous = first;
+    for frame in 1..window.frame_count {
+        let rect = crop_at(frame);
+        if rect == previous {
+            continue;
+        }
+        previous = rect;
+        // Commands are matched `>=` against the frame PTS; 0.1 ms inside the
+        // frame lands safely before the frame it belongs to.
+        let time_s = (frame as f64 / fps as f64 - 0.000_1).max(0.0);
+        script.push_str(&framing_crop_sendcmd_line(time_s, rect));
+    }
+    let (x0, y0, w0, h0) = first;
+    let output_label = "framed_plate";
+    if script.is_empty() {
+        filters.push(format!(
+            "{input_label}crop={w0}:{h0}:{x0}:{y0}:exact=1,scale={}:{}:flags=bicubic:threads=auto,setsar=1[{output_label}]",
+            canvas.width, canvas.height
+        ));
+    } else {
+        let path = write_framing_sendcmd(project_id, &script, temp_guards)?;
+        let escaped = captions::escape_filter_path(&path);
+        filters.push(format!(
+            "{input_label}sendcmd=f='{escaped}',crop@sf=w={w0}:h={h0}:x={x0}:y={y0}:exact=1,scale={}:{}:flags=bicubic:threads=auto,setsar=1[{output_label}]",
+            canvas.width, canvas.height
+        ));
+    }
+    Ok(format!("[{output_label}]"))
+}
+
+/// Smart fill mixed pass stage (ADR 024): the pass mixes fit gaps, lane-hide
+/// transitions and/or split-slot fills, so the screen is composed per frame:
+/// the native-resolution source is pinned to absolute time, cropped per frame,
+/// scaled to the interpolated destination rect (`eval=frame` expressions from
+/// the pose keyframes) and overlaid onto the canvas background. Emits
+/// `[canvas_base]` directly; the static canvas frame chrome is reported as a
+/// compatibility downgrade for mixed passes.
+#[allow(clippy::too_many_arguments)]
+fn push_framing_mixed_stage(
+    filters: &mut Vec<String>,
+    input_label: &str,
+    plan: &RenderPlan,
+    canvas: &cursor::RenderCanvas,
+    window: &CompositionWindow,
+    track: &screen_framing::ScreenFramingTrack,
+    source_dims: (u32, u32),
+    has_zoom: bool,
+    abs_pts: &str,
+    plan_duration: &str,
+    zoom_sharpening: Option<&str>,
+    bg_input_index: Option<usize>,
+    background: &str,
+    project_id: &str,
+    temp_guards: &mut Vec<TempMaskFile>,
+) -> Result<()> {
+    let fps = canvas.fps.max(1);
+    // 1. Pin the native-resolution source stream to absolute output time.
+    filters.push(format!("{input_label}setpts=N{abs_pts}[framing_src_abs]"));
+    // 2. Per-frame source crop (absolute command times, like the cursor tile).
+    let crop_at = |frame: u64| -> (u32, u32, u32, u32) {
+        let time_ms = cursor::frame_time_ms(window.first_frame + frame, fps);
+        screen_framing::framing_source_crop_px(&track.pose_at(time_ms), source_dims)
+    };
+    let first = crop_at(0);
+    let mut script = String::new();
+    let mut previous = first;
+    for frame in 1..window.frame_count {
+        let rect = crop_at(frame);
+        if rect == previous {
+            continue;
+        }
+        previous = rect;
+        let time_s =
+            (cursor::frame_time_ms(window.first_frame + frame, fps) / 1000.0 - 0.000_1).max(0.0);
+        script.push_str(&framing_crop_sendcmd_line(time_s, rect));
+    }
+    // 3. Destination rect expressions from the merged pose points.
+    let points = screen_framing::framing_pose_points_for_pass(
+        track,
+        window.start_ms(),
+        window.end_ms(),
+        FRAMING_EXPR_MAX_POINTS,
+    );
+    let width_expr = screen_framing::even_framing_expr(&screen_framing::framing_lerp_expr(
+        &points,
+        |point| point.dest_width,
+        "t",
+    ));
+    let height_expr = screen_framing::even_framing_expr(&screen_framing::framing_lerp_expr(
+        &points,
+        |point| point.dest_height,
+        "t",
+    ));
+    let x_expr = screen_framing::framing_lerp_expr(&points, |point| point.dest_x, "t");
+    let y_expr = screen_framing::framing_lerp_expr(&points, |point| point.dest_y, "t");
+    let (x0, y0, w0, h0) = first;
+    let crop_stage = if script.is_empty() {
+        format!("crop@sf=w={w0}:h={h0}:x={x0}:y={y0}:exact=1")
+    } else {
+        let path = write_framing_sendcmd(project_id, &script, temp_guards)?;
+        let escaped = captions::escape_filter_path(&path);
+        format!("sendcmd=f='{escaped}',crop@sf=w={w0}:h={h0}:x={x0}:y={y0}:exact=1")
+    };
+    filters.push(format!(
+        "[framing_src_abs]{crop_stage},scale=w='{width_expr}':h='{height_expr}':eval=frame:flags=bicubic:threads=auto,setsar=1[framing_scaled]"
+    ));
+    // 4. Canvas-sized background base (background plate or solid color).
+    if let Some(bg_idx) = bg_input_index {
+        filters.push(format!(
+            "[{bg_idx}:v]format=yuv420p,setsar=1,loop=loop=-1:size=1:start=0,fps={},trim=duration={plan_duration},setpts=PTS-STARTPTS{abs_pts}[framing_bg]",
+            canvas.fps
+        ));
+    } else {
+        let mut solid = format!(
+            "color=c={background}:s={}x{}:r={}:d={plan_duration}",
+            canvas.width, canvas.height, canvas.fps
+        );
+        if !abs_pts.is_empty() {
+            solid.push_str(&format!(",setpts=PTS{abs_pts}"));
+        }
+        let dim = canvas.background_dim.unwrap_or(0.0).clamp(0.0, 1.0);
+        if dim > 0.0 {
+            solid.push_str(&format!(
+                ",drawbox=x=0:y=0:w={}:h={}:color=black@{dim:.3}:t=fill",
+                canvas.width, canvas.height
+            ));
+        }
+        solid.push_str("[framing_bg]");
+        filters.push(solid);
+    }
+    // 5. Composite the framed screen onto the background, then apply any user
+    // zoom segments on the canvas-space framed image.
+    filters.push(format!(
+        "[framing_bg][framing_scaled]overlay=x='{x_expr}':y='{y_expr}':eval=frame:shortest=1:format=yuv420[framing_composed]"
+    ));
+    if has_zoom {
+        filters.push("[framing_composed]format=yuv420p[zoom_src]".to_string());
+        push_zoom_stage(
+            filters,
+            "[zoom_src]",
+            "canvas_base",
+            plan,
+            canvas,
+            window.first_frame,
+            window.frame_count,
+            canvas.width as f64,
+            canvas.height as f64,
+            abs_pts,
+            zoom_sharpening,
+        );
+    } else {
+        filters.push("[framing_composed]setsar=1[canvas_base]".to_string());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9007,6 +9383,7 @@ pub(crate) fn validate_export_settings(settings: &ExportSettings, plan: &RenderP
             InternalError::Media("square export requires a square project canvas".into()).into(),
         );
     }
+    screen_framing::validate(plan.screen_framing.as_ref())?;
     Ok(())
 }
 
@@ -9671,9 +10048,7 @@ fn validate_canvas(canvas: &cursor::RenderCanvas) -> Result<()> {
             .into());
         }
         if !framing.intensity.is_finite() || !(1.0..=2.0).contains(&framing.intensity) {
-            return Err(
-                InternalError::Media("screen framing intensity is invalid".into()).into(),
-            );
+            return Err(InternalError::Media("screen framing intensity is invalid".into()).into());
         }
     }
     Ok(())
@@ -11939,6 +12314,7 @@ mod tests {
             source_height: None,
         };
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "audio-window".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -12435,6 +12811,7 @@ mod tests {
     #[test]
     fn audio_graph_routes_forward_segments_through_asegment() {
         let plan = RenderPlan {
+            screen_framing: None,
             duration_ms: 4_000,
             audio_tracks: Some(vec![
                 audio_test_track(
@@ -12471,6 +12848,7 @@ mod tests {
     #[test]
     fn audio_graph_falls_back_to_atrim_for_reordered_segments() {
         let plan = RenderPlan {
+            screen_framing: None,
             duration_ms: 2_000,
             audio_tracks: Some(vec![audio_test_track(
                 "mic",
@@ -12490,6 +12868,7 @@ mod tests {
     #[test]
     fn audio_graph_keeps_the_delay_mix_only_for_overlapping_segments() {
         let plan = RenderPlan {
+            screen_framing: None,
             duration_ms: 3_000,
             audio_tracks: Some(vec![audio_test_track(
                 "mic",
@@ -12773,6 +13152,7 @@ mod tests {
 
     fn valid_plan() -> RenderPlan {
         RenderPlan {
+            screen_framing: None,
             project_id: "project-1".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -13240,6 +13620,7 @@ mod tests {
         assert!(progress.contains("3-2*"));
         let (z_expr, x_expr, y_expr) = build_zoompan_expressions(
             &RenderPlan {
+                screen_framing: None,
                 zoom_segments: vec![RenderPlanZoomSegment {
                     style: None,
                     loupe: None,
@@ -13303,6 +13684,7 @@ mod tests {
     fn clamps_zoom_crop_to_padded_content_area() {
         let (z_expr, x_expr, y_expr) = build_zoompan_expressions(
             &RenderPlan {
+                screen_framing: None,
                 zoom_segments: vec![RenderPlanZoomSegment {
                     style: None,
                     loupe: None,
@@ -14587,6 +14969,7 @@ mod tests {
         };
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-sbs-gap".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -15426,6 +15809,7 @@ mod tests {
             });
         }
         let plan = RenderPlan {
+            screen_framing: None,
             zoom_segments,
             keystrokes: Vec::new(),
             keystroke_platform: "unknown".into(),
@@ -15472,6 +15856,7 @@ mod tests {
             })
             .collect();
         let plan = RenderPlan {
+            screen_framing: None,
             zoom_segments: vec![RenderPlanZoomSegment {
                 style: None,
                 loupe: None,
@@ -15575,6 +15960,7 @@ mod tests {
         asset_paths.insert("asset-screen".to_string(), screen_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-zoom-dense-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -15722,6 +16108,7 @@ mod tests {
         asset_paths.insert("asset-screen".to_string(), screen_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-gif-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -15861,6 +16248,7 @@ mod tests {
         for (ratio, w, h) in test_cases {
             let out_path = temp_dir.join(format!("out_{}.mp4", ratio.replace(':', "_")));
             let plan = RenderPlan {
+                screen_framing: None,
                 project_id: format!("test-ratio-{}", ratio),
                 camera_layouts: Vec::new(),
                 layer_order: Vec::new(),
@@ -15968,6 +16356,7 @@ mod tests {
         {
             let out_path = temp_dir.join("out_9_16_gradient.mp4");
             let plan = RenderPlan {
+                screen_framing: None,
                 project_id: "test-ratio-9-16-gradient".into(),
                 camera_layouts: Vec::new(),
                 layer_order: Vec::new(),
@@ -16071,6 +16460,7 @@ mod tests {
         {
             let out_path = temp_dir.join("out_9_16_zoom.mp4");
             let plan = RenderPlan {
+                screen_framing: None,
                 project_id: "test-ratio-9-16-zoom".into(),
                 camera_layouts: Vec::new(),
                 layer_order: Vec::new(),
@@ -16201,6 +16591,7 @@ mod tests {
         {
             let out_path = temp_dir.join("out_9_16_shadow_border.mp4");
             let plan = RenderPlan {
+                screen_framing: None,
                 project_id: "test-ratio-9-16-shadow-border".into(),
                 camera_layouts: Vec::new(),
                 layer_order: Vec::new(),
@@ -16317,6 +16708,7 @@ mod tests {
 
             let out_path = temp_dir.join("out_9_16_image_bg.mp4");
             let plan = RenderPlan {
+                screen_framing: None,
                 project_id: "test-ratio-9-16-image-bg".into(),
                 camera_layouts: Vec::new(),
                 layer_order: Vec::new(),
@@ -16464,6 +16856,7 @@ mod tests {
         asset_paths.insert("asset-screen".to_string(), screen_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-webp-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -16594,6 +16987,7 @@ mod tests {
         asset_paths.insert("screen-1".into(), screen_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-gif-downscale".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -17002,6 +17396,7 @@ mod tests {
         asset_paths.insert("asset-screen".to_string(), video_path.clone());
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-project-1".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -17452,6 +17847,7 @@ mod tests {
         asset_paths.insert("asset-cursor".to_string(), screen_path.clone());
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-layering".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -17936,6 +18332,7 @@ mod tests {
         asset_paths.insert("rec-1:webcam:2".to_string(), webcam_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-webcam-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -18128,6 +18525,7 @@ mod tests {
         asset_paths.insert("rec-1:microphone:1".to_string(), mic_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-webcam-full-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -18404,6 +18802,7 @@ mod tests {
 
         // Include all 3 modes (redact, blur, pixelate) with odd coordinates to verify outward even snapping
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-mask-export-project".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -18609,6 +19008,7 @@ mod tests {
 
         // Canvas 4:5 (240x300) with two overlays having ODD dimensions and float coordinates
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-cam-align".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -18839,6 +19239,7 @@ mod tests {
         asset_paths.insert("camera-asset".to_string(), camera_path);
 
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "test-cam-render".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -19124,6 +19525,7 @@ mod tests {
             });
         }
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "dense-smart-cut".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
@@ -19330,6 +19732,7 @@ mod tests {
     #[test]
     fn camera_layout_pose_flattens_and_sorts_windows() {
         let plan = RenderPlan {
+            screen_framing: None,
             project_id: "pose".into(),
             duration_ms: 10_000,
             segments: Vec::new(),
@@ -19486,5 +19889,629 @@ mod tests {
     fn even_layout_expr_forces_even_dimensions() {
         let expr = even_layout_expr("if(t,101,51)");
         assert_eq!(expr, "max(2,floor((if(t,101,51))/2)*2)");
+    }
+
+    fn framing_test_keyframe(
+        time_ms: u64,
+        source_x: f64,
+        source_width: f64,
+        dest: (f64, f64, f64, f64),
+    ) -> RenderPlanScreenFramingKeyframe {
+        RenderPlanScreenFramingKeyframe {
+            time_ms,
+            source_x,
+            source_y: 0.0,
+            source_width,
+            source_height: 1.0,
+            dest_x: dest.0,
+            dest_y: dest.1,
+            dest_width: dest.2,
+            dest_height: dest.3,
+        }
+    }
+
+    fn framing_test_canvas() -> cursor::RenderCanvas {
+        cursor::RenderCanvas {
+            width: 1080,
+            height: 1920,
+            fps: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn framing_uniform_fill_stage_crops_and_scales_with_sendcmd_when_moving() {
+        let canvas = framing_test_canvas();
+        let window = CompositionWindow::from_frames(0, 20, 10);
+        let cover_width = (1080.0 * 9.0 / 16.0) / 1920.0;
+        let fill = (0.0, 0.0, 1080.0, 1920.0);
+        let track = screen_framing::ScreenFramingTrack {
+            framing: RenderPlanScreenFraming {
+                windows: vec![RenderPlanScreenFramingWindow {
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    mode: "fill".into(),
+                    keyframes: vec![
+                        framing_test_keyframe(0, 0.05, cover_width, fill),
+                        framing_test_keyframe(2_000, 0.55, cover_width, fill),
+                    ],
+                }],
+            },
+            fit_rect: (0.0, 656.0, 1080.0, 608.0),
+        };
+        let mut filters = Vec::new();
+        let mut guards = Vec::new();
+        let out = push_framing_uniform_fill_stage(
+            &mut filters,
+            "[src]",
+            &canvas,
+            &window,
+            &track,
+            (1920, 1080),
+            "framing-test",
+            &mut guards,
+        )
+        .expect("framing stage");
+        assert_eq!(out, "[framed_plate]");
+        assert_eq!(filters.len(), 1);
+        let filter = &filters[0];
+        // sendcmd sits before the crop so a command lands on its own frame.
+        assert!(filter.starts_with("[src]sendcmd=f='"));
+        assert!(filter.contains("crop@sf=w="));
+        assert!(filter.contains(":exact=1,scale=1080:1920:flags=bicubic"));
+        assert!(filter.ends_with("[framed_plate]"));
+        assert_eq!(guards.len(), 1);
+        let script = std::fs::read_to_string(&guards[0].0).expect("script readable");
+        assert!(script.contains("crop@sf w "));
+        assert!(script.contains("crop@sf h "));
+        assert!(script.contains("crop@sf x "));
+        assert!(script.contains("crop@sf y "));
+        // The crop follows the cursor across the frames: several moves.
+        assert!(script.lines().count() >= 8);
+    }
+
+    #[test]
+    fn framing_uniform_fill_stage_uses_a_plain_crop_when_static() {
+        let canvas = framing_test_canvas();
+        let window = CompositionWindow::from_frames(0, 20, 10);
+        let fill = (0.0, 0.0, 1080.0, 1920.0);
+        let track = screen_framing::ScreenFramingTrack {
+            framing: RenderPlanScreenFraming {
+                windows: vec![RenderPlanScreenFramingWindow {
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    mode: "fill".into(),
+                    keyframes: vec![
+                        framing_test_keyframe(0, 0.3, 0.316, fill),
+                        framing_test_keyframe(2_000, 0.3, 0.316, fill),
+                    ],
+                }],
+            },
+            fit_rect: (0.0, 656.0, 1080.0, 608.0),
+        };
+        let mut filters = Vec::new();
+        let mut guards = Vec::new();
+        let out = push_framing_uniform_fill_stage(
+            &mut filters,
+            "[src]",
+            &canvas,
+            &window,
+            &track,
+            (1920, 1080),
+            "framing-test",
+            &mut guards,
+        )
+        .expect("framing stage");
+        assert_eq!(out, "[framed_plate]");
+        assert!(guards.is_empty(), "a static crop needs no sendcmd script");
+        assert!(filters[0].starts_with("[src]crop="));
+        assert!(!filters[0].contains("sendcmd"));
+        assert!(filters[0].contains("scale=1080:1920"));
+    }
+
+    #[test]
+    fn framing_mixed_stage_composes_the_scaled_screen_over_the_background() {
+        let canvas = framing_test_canvas();
+        let window = CompositionWindow::from_frames(0, 10, 10);
+        let plan = valid_plan();
+        let track = screen_framing::ScreenFramingTrack {
+            framing: RenderPlanScreenFraming {
+                windows: vec![RenderPlanScreenFramingWindow {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    mode: "transition".into(),
+                    keyframes: vec![
+                        framing_test_keyframe(0, 0.0, 1.0, (0.0, 656.0, 1080.0, 608.0)),
+                        framing_test_keyframe(1_000, 0.05, 0.3164, (0.0, 0.0, 1080.0, 1920.0)),
+                    ],
+                }],
+            },
+            fit_rect: (0.0, 656.0, 1080.0, 608.0),
+        };
+        let mut filters = Vec::new();
+        let mut guards = Vec::new();
+        push_framing_mixed_stage(
+            &mut filters,
+            "[framing_src_grid]",
+            &plan,
+            &canvas,
+            &window,
+            &track,
+            (1920, 1080),
+            false,
+            "",
+            "1.000000",
+            None,
+            None,
+            "#000000",
+            "framing-test",
+            &mut guards,
+        )
+        .expect("mixed framing stage");
+        let graph = filters.join("\n");
+        assert!(graph.contains("[framing_src_grid]setpts=N[framing_src_abs]"));
+        assert!(
+            graph.contains("scale=w='max(2,floor((if(lt(t,"),
+            "graph was:\n{graph}"
+        );
+        assert!(graph.contains(":eval=frame:flags=bicubic"));
+        assert!(graph.contains("overlay=x='if(lt(t,"));
+        assert!(graph.contains("color=c=#000000:s=1080x1920"));
+        assert!(graph.contains("[framing_composed]setsar=1[canvas_base]"));
+        // The source crop moves along the transition (sendcmd script written).
+        assert_eq!(guards.len(), 1);
+        let script = std::fs::read_to_string(&guards[0].0).expect("script readable");
+        assert!(script.contains("crop@sf w "));
+    }
+
+    #[test]
+    fn framing_mixed_stage_applies_user_zoom_on_the_canvas_plate() {
+        let canvas = framing_test_canvas();
+        let window = CompositionWindow::from_frames(0, 10, 10);
+        let mut plan = valid_plan();
+        plan.zoom_segments = vec![RenderPlanZoomSegment {
+            id: "zoom-1".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+            target: RenderCropFloat {
+                x: 0.0,
+                y: 0.0,
+                width: 540.0,
+                height: 960.0,
+            },
+            scale: 2.0,
+            easing: "linear".into(),
+            transition_in_ms: 0,
+            transition_out_ms: 0,
+            enabled: true,
+            mode: "manual".into(),
+            source: "manual".into(),
+            preset: "manual-only".into(),
+            follow_deadzone_percent: None,
+            follow_smoothing_alpha: None,
+            label: None,
+            from_target: None,
+            from_scale: None,
+            keyframes: None,
+            motion_plan: None,
+            style: None,
+            loupe: None,
+        }];
+        let fill = (0.0, 0.0, 1080.0, 1920.0);
+        let track = screen_framing::ScreenFramingTrack {
+            framing: RenderPlanScreenFraming {
+                windows: vec![RenderPlanScreenFramingWindow {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    mode: "fill".into(),
+                    keyframes: vec![
+                        framing_test_keyframe(0, 0.3, 0.316, fill),
+                        framing_test_keyframe(1_000, 0.3, 0.316, fill),
+                    ],
+                }],
+            },
+            fit_rect: (0.0, 656.0, 1080.0, 608.0),
+        };
+        let mut filters = Vec::new();
+        let mut guards = Vec::new();
+        push_framing_mixed_stage(
+            &mut filters,
+            "[framing_src_grid]",
+            &plan,
+            &canvas,
+            &window,
+            &track,
+            (1920, 1080),
+            true,
+            "",
+            "1.000000",
+            None,
+            None,
+            "#000000",
+            "framing-test",
+            &mut guards,
+        )
+        .expect("mixed framing stage");
+        let graph = filters.join("\n");
+        assert!(graph.contains("[framing_composed]format=yuv420p[zoom_src]"));
+        assert!(graph.contains("[canvas_base]"));
+        assert!(!graph.contains("[framing_composed]setsar=1[canvas_base]"));
+    }
+
+    /// End-to-end compatibility render of a smart-fill (ADR 024) project: a
+    /// 16:9 recording on a 9:16 canvas must fill the whole canvas with the
+    /// centred cover crop (the green middle band of the three-band source),
+    /// not letterbox the recording over the background.
+    #[test]
+    fn test_smart_fill_compat_renders_full_bleed_cover() {
+        let ffmpeg = match crate::media::resolve_executable("ffmpeg") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let ffprobe = match crate::media::resolve_executable("ffprobe") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let temp_dir =
+            std::env::temp_dir().join(format!("rf-test-smart-fill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let screen_path = temp_dir.join("screen.mp4");
+        let source_filter = "color=c=black:s=640x360:r=10:d=1,\
+drawbox=x=0:y=0:w=214:h=360:color=red:t=fill,\
+drawbox=x=214:y=0:w=212:h=360:color=green:t=fill,\
+drawbox=x=426:y=0:w=214:h=360:color=blue:t=fill";
+        let status = crate::process::create_command(&*ffmpeg.to_string_lossy())
+            .args(["-y", "-f", "lavfi", "-i", source_filter])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&screen_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "generate smart fill test media");
+
+        let mut asset_paths = HashMap::new();
+        asset_paths.insert("asset-screen".to_string(), screen_path);
+
+        let canvas = cursor::RenderCanvas {
+            width: 360,
+            height: 640,
+            fps: 10,
+            background: "#000000".into(),
+            ..Default::default()
+        };
+        let cover_width = (360.0 * 9.0 / 16.0) / 640.0;
+        let cover_x = (1.0 - cover_width) / 2.0;
+        let fill = (0.0, 0.0, 360.0, 640.0);
+        let framing = RenderPlanScreenFraming {
+            windows: vec![RenderPlanScreenFramingWindow {
+                start_ms: 0,
+                end_ms: 1_000,
+                mode: "fill".into(),
+                keyframes: vec![
+                    RenderPlanScreenFramingKeyframe {
+                        time_ms: 0,
+                        source_x: cover_x,
+                        source_y: 0.0,
+                        source_width: cover_width,
+                        source_height: 1.0,
+                        dest_x: fill.0,
+                        dest_y: fill.1,
+                        dest_width: fill.2,
+                        dest_height: fill.3,
+                    },
+                    RenderPlanScreenFramingKeyframe {
+                        time_ms: 1_000,
+                        source_x: cover_x,
+                        source_y: 0.0,
+                        source_width: cover_width,
+                        source_height: 1.0,
+                        dest_x: fill.0,
+                        dest_y: fill.1,
+                        dest_width: fill.2,
+                        dest_height: fill.3,
+                    },
+                ],
+            }],
+        };
+        let make_plan = |screen_framing: Option<RenderPlanScreenFraming>| RenderPlan {
+            screen_framing,
+            project_id: "test-smart-fill".into(),
+            camera_layouts: Vec::new(),
+            layer_order: Vec::new(),
+            duration_ms: 1_000,
+            segments: vec![RenderSegment {
+                asset_id: "asset-screen".into(),
+                stream_index: Some(0),
+                volume: None,
+                fade_in_ms: None,
+                fade_out_ms: None,
+                volume_keyframes: None,
+                audio_filter: None,
+                speed: 1.0,
+                source_in_ms: 0,
+                source_out_ms: 1_000,
+                output_start_ms: 0,
+                output_end_ms: 1_000,
+                source_width: Some(640),
+                source_height: Some(360),
+            }],
+            gaps: Vec::new(),
+            overlays: Vec::new(),
+            captions: Vec::new(),
+            caption_mode: "burn-in".into(),
+            chapters: Vec::new(),
+            chapter_mode: "embed".into(),
+            masks: Vec::new(),
+            zoom_segments: Vec::new(),
+            cursor_effects: Vec::new(),
+            overlay_render_plan: None,
+            canvas: Some(canvas.clone()),
+            audio: None,
+            audio_tracks: None,
+            annotations: Vec::new(),
+            texts: Vec::new(),
+            images: Vec::new(),
+            keystrokes: Vec::new(),
+            keystroke_platform: "unknown".into(),
+        };
+        let settings = ExportSettings {
+            preset: "balanced".into(),
+            codec: "h264".into(),
+            encoder: "software".into(),
+            container: "mp4".into(),
+            resolution: "canvas".into(),
+            frame_rate: "project".into(),
+            prores_profile: "hq".into(),
+            caption_mode: "burn-in".into(),
+            chapter_mode: "embed".into(),
+            range: None,
+            keystroke_overlay: None,
+            renderer: "compatibility".into(),
+        };
+        let extract_frame = |output_path: &std::path::Path| -> Vec<u8> {
+            let output = crate::process::create_command(&*ffmpeg.to_string_lossy())
+                .args(["-y", "-ss", "0.5", "-i"])
+                .arg(output_path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "extract smart fill frame");
+            assert_eq!(output.stdout.len(), 360 * 640 * 3);
+            output.stdout
+        };
+        let is_green = |pixel: (u8, u8, u8)| pixel.1 > 90 && pixel.0 < 80 && pixel.2 < 80;
+
+        let filled_path = temp_dir.join("smart_fill.mp4");
+        let result = render_timeline_composition(
+            &ffmpeg.to_string_lossy(),
+            &filled_path,
+            &make_plan(Some(framing)),
+            "test-smart-fill",
+            &asset_paths,
+            &settings,
+            encoding::ExportEncoder::Software,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &|_| {},
+            None,
+            Some(&ffprobe),
+        );
+        assert!(
+            result.is_ok(),
+            "smart fill render failed: {:?}",
+            result.err()
+        );
+        let filled = extract_frame(&filled_path);
+        for (x, y) in [(5usize, 5usize), (180, 40), (180, 320), (350, 630)] {
+            let i = (y * 360 + x) * 3;
+            let pixel = (filled[i], filled[i + 1], filled[i + 2]);
+            assert!(
+                is_green(pixel),
+                "smart fill should cover ({x},{y}) with the centred green band, got {pixel:?}"
+            );
+        }
+
+        // Same plan without framing stays letterboxed: the top-left corner is
+        // the black canvas background, not the screen.
+        let fit_path = temp_dir.join("smart_fit.mp4");
+        let result = render_timeline_composition(
+            &ffmpeg.to_string_lossy(),
+            &fit_path,
+            &make_plan(None),
+            "test-smart-fill",
+            &asset_paths,
+            &settings,
+            encoding::ExportEncoder::Software,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &|_| {},
+            None,
+            Some(&ffprobe),
+        );
+        assert!(
+            result.is_ok(),
+            "legacy fit render failed: {:?}",
+            result.err()
+        );
+        let fit = extract_frame(&fit_path);
+        let corner = (fit[0], fit[1], fit[2]);
+        assert!(
+            !is_green(corner),
+            "legacy fit should leave the canvas background at the corner, got {corner:?}"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// End-to-end compatibility render of a mixed smart-fill pass: the first
+    /// second fills the canvas (cover crop), the second falls back to the
+    /// legacy fitted letterbox. Exercises the mixed stage's per-frame crop
+    /// `sendcmd`, `eval=frame` destination expressions and background composite.
+    #[test]
+    fn test_smart_fill_mixed_pass_switches_between_fill_and_fit() {
+        let ffmpeg = match crate::media::resolve_executable("ffmpeg") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let ffprobe = match crate::media::resolve_executable("ffprobe") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let temp_dir =
+            std::env::temp_dir().join(format!("rf-test-smart-mixed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let screen_path = temp_dir.join("screen.mp4");
+        let source_filter = "color=c=black:s=640x360:r=10:d=2,\
+drawbox=x=0:y=0:w=214:h=360:color=red:t=fill,\
+drawbox=x=214:y=0:w=212:h=360:color=green:t=fill,\
+drawbox=x=426:y=0:w=214:h=360:color=blue:t=fill";
+        let status = crate::process::create_command(&*ffmpeg.to_string_lossy())
+            .args(["-y", "-f", "lavfi", "-i", source_filter])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&screen_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "generate mixed smart fill test media");
+
+        let mut asset_paths = HashMap::new();
+        asset_paths.insert("asset-screen".to_string(), screen_path);
+        let canvas = cursor::RenderCanvas {
+            width: 360,
+            height: 640,
+            fps: 10,
+            background: "#000000".into(),
+            ..Default::default()
+        };
+        let cover_width = (360.0 * 9.0 / 16.0) / 640.0;
+        let cover_x = (1.0 - cover_width) / 2.0;
+        let fill = (0.0, 0.0, 360.0, 640.0);
+        let fill_keyframe = |time_ms: u64| RenderPlanScreenFramingKeyframe {
+            time_ms,
+            source_x: cover_x,
+            source_y: 0.0,
+            source_width: cover_width,
+            source_height: 1.0,
+            dest_x: fill.0,
+            dest_y: fill.1,
+            dest_width: fill.2,
+            dest_height: fill.3,
+        };
+        let plan = RenderPlan {
+            screen_framing: Some(RenderPlanScreenFraming {
+                windows: vec![RenderPlanScreenFramingWindow {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    mode: "fill".into(),
+                    keyframes: vec![fill_keyframe(0), fill_keyframe(1_000)],
+                }],
+            }),
+            project_id: "test-smart-mixed".into(),
+            camera_layouts: Vec::new(),
+            layer_order: Vec::new(),
+            duration_ms: 2_000,
+            segments: vec![RenderSegment {
+                asset_id: "asset-screen".into(),
+                stream_index: Some(0),
+                volume: None,
+                fade_in_ms: None,
+                fade_out_ms: None,
+                volume_keyframes: None,
+                audio_filter: None,
+                speed: 1.0,
+                source_in_ms: 0,
+                source_out_ms: 2_000,
+                output_start_ms: 0,
+                output_end_ms: 2_000,
+                source_width: Some(640),
+                source_height: Some(360),
+            }],
+            gaps: Vec::new(),
+            overlays: Vec::new(),
+            captions: Vec::new(),
+            caption_mode: "burn-in".into(),
+            chapters: Vec::new(),
+            chapter_mode: "embed".into(),
+            masks: Vec::new(),
+            zoom_segments: Vec::new(),
+            cursor_effects: Vec::new(),
+            overlay_render_plan: None,
+            canvas: Some(canvas),
+            audio: None,
+            audio_tracks: None,
+            annotations: Vec::new(),
+            texts: Vec::new(),
+            images: Vec::new(),
+            keystrokes: Vec::new(),
+            keystroke_platform: "unknown".into(),
+        };
+        let settings = ExportSettings {
+            preset: "balanced".into(),
+            codec: "h264".into(),
+            encoder: "software".into(),
+            container: "mp4".into(),
+            resolution: "canvas".into(),
+            frame_rate: "project".into(),
+            prores_profile: "hq".into(),
+            caption_mode: "burn-in".into(),
+            chapter_mode: "embed".into(),
+            range: None,
+            keystroke_overlay: None,
+            renderer: "compatibility".into(),
+        };
+        let out_path = temp_dir.join("smart_mixed.mp4");
+        let result = render_timeline_composition(
+            &ffmpeg.to_string_lossy(),
+            &out_path,
+            &plan,
+            "test-smart-mixed",
+            &asset_paths,
+            &settings,
+            encoding::ExportEncoder::Software,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &|_| {},
+            None,
+            Some(&ffprobe),
+        );
+        assert!(
+            result.is_ok(),
+            "mixed smart fill render failed: {:?}",
+            result.err()
+        );
+        let frame_at = |at_s: &str| -> Vec<u8> {
+            let output = crate::process::create_command(&*ffmpeg.to_string_lossy())
+                .args(["-y", "-ss", at_s, "-i"])
+                .arg(&out_path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "extract mixed smart fill frame");
+            assert_eq!(output.stdout.len(), 360 * 640 * 3);
+            output.stdout
+        };
+        let pixel = |frame: &[u8], x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * 360 + x) * 3;
+            (frame[i], frame[i + 1], frame[i + 2])
+        };
+        let is_green = |p: (u8, u8, u8)| p.1 > 90 && p.0 < 80 && p.2 < 80;
+        let is_dark = |p: (u8, u8, u8)| p.0 < 50 && p.1 < 50 && p.2 < 50;
+
+        let filled = frame_at("0.5");
+        assert!(
+            is_green(pixel(&filled, 5, 5)),
+            "fill frame corner should be green"
+        );
+        assert!(
+            is_green(pixel(&filled, 180, 320)),
+            "fill frame centre should be green"
+        );
+
+        let fitted = frame_at("1.6");
+        assert!(
+            is_dark(pixel(&fitted, 5, 5)),
+            "fit frame corner should be the black background, got {:?}",
+            pixel(&fitted, 5, 5)
+        );
+        assert!(
+            is_green(pixel(&fitted, 180, 320)),
+            "fit frame centre should still show the centred green band, got {:?}",
+            pixel(&fitted, 180, 320)
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

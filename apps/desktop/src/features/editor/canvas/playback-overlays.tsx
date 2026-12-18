@@ -43,6 +43,8 @@ interface PlaybackOverlaysProps {
   framingRef: React.RefObject<HTMLDivElement | null>
   /** Native screen recording dimensions (smart fill aspect + pose mapping). */
   screenSourceSize?: { width: number; height: number } | null
+  /** Hold-to-peek: force the legacy fit framing (full uncropped recording). */
+  forceFitFraming?: boolean
   videoBounds: PlaybackVideoBounds
   isZoomFraming: boolean
   selectedZoomSegment: ManualZoomSegment | null
@@ -69,6 +71,7 @@ export function PlaybackOverlays({
   clipRef,
   framingRef,
   screenSourceSize,
+  forceFitFraming = false,
   videoBounds,
   isZoomFraming,
   selectedZoomSegment,
@@ -82,8 +85,9 @@ export function PlaybackOverlays({
       resolvePreviewComposition(timeline, playheadMs, {
         cursorEngine,
         sourceSize: screenSourceSize,
+        forceFitFraming,
       }),
-    [cursorEngine, timeline, playheadMs, screenSourceSize],
+    [cursorEngine, timeline, playheadMs, screenSourceSize, forceFitFraming],
   )
 
   const cssZoomTransform = useMemo(

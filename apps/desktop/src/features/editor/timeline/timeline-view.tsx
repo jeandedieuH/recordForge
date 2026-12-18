@@ -84,7 +84,7 @@ import {
   zoomTargetForCursorPoint,
 } from "@recordforge/cursor-core"
 import { buildOverlayRenderPlan, isTimelineAudioMuted } from "@recordforge/media-core"
-import { AlertCircle, Monitor, ZoomIn } from "lucide-react"
+import { AlertCircle, Eye, Monitor, ZoomIn } from "lucide-react"
 import { Button, EmptyState, IconButton, Progress, Skeleton, cn, useToast } from "@recordforge/ui"
 import { useEditorStore } from "../../../stores/editor-store"
 import { useTimelineStore } from "../../../stores/timeline-store"
@@ -655,7 +655,11 @@ export function TimelineView({
   const screenClipRef = useRef<HTMLDivElement | null>(null)
   const screenFramingRef = useRef<HTMLDivElement | null>(null)
   const screenFramingEngagedRef = useRef(false)
+  const screenFramingWouldRef = useRef(false)
   const [screenFramingEngaged, setScreenFramingEngaged] = useState(false)
+  const [screenFramingWould, setScreenFramingWould] = useState(false)
+  const peekFullRecordingRef = useRef(false)
+  const [peekFullRecording, setPeekFullRecording] = useState(false)
   const [screenSourceSize, setScreenSourceSize] = useState<{
     width: number
     height: number
@@ -711,9 +715,13 @@ export function TimelineView({
       timeline?.canvas.aspectRatio === "16:9" ? 0.5 : (timeline?.canvas.videoPositionY ?? 0.5)
 
     // Smart fill engages its framing wrapper (PlaybackOverlays writes the pose
-    // per frame), so the clip/zoom surface spans the whole canvas here.
-    const framingEngaged = resolveFramingEngaged(getPlayheadSnapshot())
+    // per frame), so the clip/zoom surface spans the whole canvas here. While
+    // the user holds Peek (`\`), the surface falls back to the fitted bounds.
+    const framingWould = resolveFramingEngaged(getPlayheadSnapshot())
+    const framingEngaged = framingWould && !peekFullRecordingRef.current
+    screenFramingWouldRef.current = framingWould
     screenFramingEngagedRef.current = framingEngaged
+    setScreenFramingWould(framingWould)
     setScreenFramingEngaged(framingEngaged)
 
     const slot = screenSlotRef.current
@@ -810,8 +818,8 @@ export function TimelineView({
     // when the resolved framing mode flips.
     const refreshFramingIfChanged = () => {
       const next = resolveFramingEngaged(getPlayheadSnapshot())
-      if (next !== screenFramingEngagedRef.current) {
-        screenFramingEngagedRef.current = next
+      if (next !== screenFramingWouldRef.current) {
+        screenFramingWouldRef.current = next
         updateVideoBounds()
       }
     }
@@ -829,6 +837,42 @@ export function TimelineView({
     updateVideoBounds,
     resolveFramingEngaged,
   ])
+
+  // Hold `\` to peek at the full uncropped recording (same as the toolbar Peek
+  // button). Re-runs updateVideoBounds so the surface returns to the fitted box.
+  useEffect(() => {
+    peekFullRecordingRef.current = peekFullRecording
+    updateVideoBounds()
+  }, [peekFullRecording, updateVideoBounds])
+
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false
+      const tag = target.tagName
+      return target.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT"
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "\\" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+        return
+      }
+      if (isEditableTarget(event.target)) return
+      event.preventDefault()
+      setPeekFullRecording(true)
+    }
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key !== "\\") return
+      setPeekFullRecording(false)
+    }
+    const handleBlur = () => setPeekFullRecording(false)
+    window.addEventListener("keydown", handleKeyDown)
+    window.addEventListener("keyup", handleKeyUp)
+    window.addEventListener("blur", handleBlur)
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown)
+      window.removeEventListener("keyup", handleKeyUp)
+      window.removeEventListener("blur", handleBlur)
+    }
+  }, [])
 
   const canvasStyle = useMemo<React.CSSProperties>(() => {
     if (!timeline) return {}
@@ -2309,7 +2353,18 @@ export function TimelineView({
             className="@container-size relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-border bg-black p-2 shadow-e2"
           >
             {/* Direct On-Canvas Framing & Aspect Ratio Toolbar */}
-            <CanvasToolbarOverlay />
+            <CanvasToolbarOverlay onPeekActiveChange={setPeekFullRecording} />
+
+            {/* Hold-to-peek badge: visible only while the full recording is shown. */}
+            {peekFullRecording && screenFramingWould ? (
+              <div
+                className="pointer-events-none absolute right-3 top-3 z-40 flex items-center gap-1.5 rounded-full border border-primary/40 bg-background/85 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-e3 backdrop-blur-md"
+                role="status"
+              >
+                <Eye className="size-3.5 text-primary" aria-hidden />
+                <span>Showing full recording</span>
+              </div>
+            ) : null}
 
             {/* Zoom framing: while a zoom segment is selected the screen renders
                 unzoomed for accurate frame editing; this toggles back to the real
@@ -2541,6 +2596,7 @@ export function TimelineView({
                   clipRef={screenClipRef}
                   framingRef={screenFramingRef}
                   screenSourceSize={screenSourceSize}
+                  forceFitFraming={peekFullRecording}
                   videoBounds={videoBounds}
                   isZoomFraming={isZoomFraming}
                   selectedZoomSegment={selectedZoomSegment}

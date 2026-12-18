@@ -2073,6 +2073,7 @@ mod tests {
 
     fn test_plan(zoom_segments: Vec<RenderPlanZoomSegment>) -> RenderPlan {
         RenderPlan {
+            screen_framing: None,
             project_id: "camera-test".into(),
             camera_layouts: Vec::new(),
             layer_order: Vec::new(),
