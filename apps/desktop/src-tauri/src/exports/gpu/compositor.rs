@@ -228,9 +228,20 @@ impl CanvasFrame {
     }
 }
 
+/// Smart fill (ADR 024) framing pose for one frame: the normalized source
+/// sub-rect shown, and the user zoom crop normalized in framed-content
+/// (destination-local) uv space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct FramingFrame {
+    pub source: [f32; 4],
+    pub crop: [f32; 4],
+}
+
 /// Everything one output frame needs, excluding the decoded screen frame.
 pub(super) struct FrameRequest {
     pub crop: Crop,
+    /// Smart fill pose for this frame; `None` keeps the legacy fitted sampling.
+    pub framing: Option<FramingFrame>,
     /// False on timeline-gap frames (F2): the composite pass paints the canvas
     /// background only and skips the screen entirely.
     pub has_screen: bool,
@@ -294,6 +305,9 @@ struct FrameParams {
     loupe_ring_b: [f32; 4],
     // x = presence, y = shadow blur, z = shadow opacity, w = glass rim.
     loupe_style: [f32; 4],
+    // Smart fill (ADR 024): normalized source sub-rect (x, y, w, h) shown in
+    // the destination rect. w <= 0 disables framing (legacy fitted sampling).
+    framing: [f32; 4],
 }
 
 /// Motion-blur shutter strip: continuous normalized `[x, y, w, h]` content-UV
@@ -709,6 +723,7 @@ impl Compositor {
             loupe_ring: [0.0; 4],
             loupe_ring_b: [0.0; 4],
             loupe_style: [0.0; 4],
+            framing: [0.0; 4],
         };
         let mut sbs_params = params;
         sbs_params.background[3] = 1.0 - f32::from(sbs_plate);
@@ -1361,12 +1376,24 @@ impl Compositor {
             request.dest.2.max(1.0) as f32,
             request.dest.3.max(1.0) as f32,
         ];
-        self.params.crop = [
-            request.crop.x as f32 / full.2.max(1.0) as f32,
-            request.crop.y as f32 / full.3.max(1.0) as f32,
-            request.crop.width as f32 / full.2.max(1.0) as f32,
-            request.crop.height as f32 / full.3.max(1.0) as f32,
-        ];
+        // Smart fill frames arrive with both the pose source sub-rect and the
+        // destination-local zoom crop already normalized; legacy frames
+        // normalize the integer content crop against the decoded source rect.
+        match &request.framing {
+            Some(framing) => {
+                self.params.framing = framing.source;
+                self.params.crop = framing.crop;
+            }
+            None => {
+                self.params.framing = [0.0; 4];
+                self.params.crop = [
+                    request.crop.x as f32 / full.2.max(1.0) as f32,
+                    request.crop.y as f32 / full.3.max(1.0) as f32,
+                    request.crop.width as f32 / full.2.max(1.0) as f32,
+                    request.crop.height as f32 / full.3.max(1.0) as f32,
+                ];
+            }
+        }
         self.params.corner[0] = radius as f32;
         // Sharpening follows the frame's own crop: an identity frame in a zoom
         // plan must keep its pixels.
@@ -1412,6 +1439,8 @@ impl Compositor {
                 self.queue
                     .write_buffer(buffer, row * (13 + offset as u64), pod_bytes(values));
             }
+            self.queue
+                .write_buffer(buffer, row * 18, pod_bytes(&self.params.framing));
         }
 
         let mut encoder = self
@@ -3048,6 +3077,7 @@ mod tests {
     fn request(width: u32, height: u32, crop: Crop) -> FrameRequest {
         FrameRequest {
             crop,
+            framing: None,
             has_screen: true,
             blur: None,
             loupe: None,
@@ -3129,6 +3159,76 @@ mod tests {
             1,
             "identity",
         );
+    }
+
+    #[test]
+    fn framing_pose_samples_a_sub_rect_and_compounds_with_the_crop() {
+        let (width, height) = (64, 32);
+        let Some(mut compositor) = compositor(width, height) else {
+            return;
+        };
+        // Left half luma 60, right half luma 200.
+        let full_crop = Crop {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+
+        // Framing the right half stretches it across the destination rect.
+        let mut req = request(width, height, full_crop);
+        req.framing = Some(FramingFrame {
+            source: [0.5, 0.0, 0.5, 1.0],
+            crop: [0.0, 0.0, 1.0, 1.0],
+        });
+        compositor
+            .submit(Frame::Compose(step_frame(width, height, 32, 60, 200)), req)
+            .expect("submit");
+        let out = compositor.drain().expect("drain").remove(0);
+        for x in [4u32, 16, 32, 60] {
+            let luma = luma_row(&out, width, 16)[x as usize] as i16;
+            assert!(
+                (luma - 200).abs() <= 5,
+                "framed right half luma at x={x}: {luma}"
+            );
+        }
+
+        // The zoom crop runs inside the framed view: cropping the left half
+        // of the full source lands on the dark block...
+        let mut req = request(width, height, full_crop);
+        req.framing = Some(FramingFrame {
+            source: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0, 0.0, 0.5, 1.0],
+        });
+        compositor
+            .submit(Frame::Compose(step_frame(width, height, 32, 60, 200)), req)
+            .expect("submit");
+        let out = compositor.drain().expect("drain").remove(0);
+        for x in [4u32, 32, 60] {
+            let luma = luma_row(&out, width, 16)[x as usize] as i16;
+            assert!(
+                (luma - 60).abs() <= 5,
+                "left-half crop luma at x={x}: {luma}"
+            );
+        }
+        // ...and cropping the right half of a right-half framing stays bright:
+        // the crop is relative to the framed content, not the source.
+        let mut req = request(width, height, full_crop);
+        req.framing = Some(FramingFrame {
+            source: [0.5, 0.0, 0.5, 1.0],
+            crop: [0.5, 0.0, 0.5, 1.0],
+        });
+        compositor
+            .submit(Frame::Compose(step_frame(width, height, 32, 60, 200)), req)
+            .expect("submit");
+        let out = compositor.drain().expect("drain").remove(0);
+        for x in [4u32, 32, 60] {
+            let luma = luma_row(&out, width, 16)[x as usize] as i16;
+            assert!(
+                (luma - 200).abs() <= 5,
+                "compounded framing+crop luma at x={x}: {luma}"
+            );
+        }
     }
 
     #[test]

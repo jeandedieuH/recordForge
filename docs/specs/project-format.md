@@ -49,6 +49,8 @@ sessions/{session_id}/
     "padding": 0,
     "borderRadius": 0,
     "shadow": false,
+    // Smart fill screen framing (ADR 024). Optional; absent = auto (mode "auto", intensity 1.5).
+    "screenFraming": { "mode": "auto", "intensity": 1.5 },
     // Frame border (#11). Every field is optional; absent means no border.
     "borderWidth": 8,
     "borderColor": "#ffffff",
@@ -209,6 +211,28 @@ else `pinned`), and `transform` is then mirrored back from the frame
 frames are never touched. New projects written by older builds therefore load
 with both fields, and projects written by this build still open in older builds
 via the mirrored `transform`.
+
+### 2.2.5 Smart fill screen framing (ADR 024)
+
+`canvas.screenFraming` is optional; absent means `{ mode: "auto", intensity: 1.5 }`
+(so existing camera-less letterboxed projects adopt smart fill automatically).
+
+| Field       | Type   | Default  | Description                                                                                                                  |
+| ----------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `mode`      | enum   | `auto`   | `auto`: fill when the screen would letterbox and no camera is visible; `on` / `off`: pin the framing.                        |
+| `intensity` | number | `1.5`    | Maximum extra zoom over the cover-minimum fill view while the cursor is active (1–2).                                         |
+
+- A canvas-level framing setting only — no timeline lane or clip type. Screen
+  framing windows are compiled by `buildScreenFramingPlan` and persisted in the
+  render plan (`screenFraming`, ADR 024), not in `project.json`.
+- While filling, canvas padding and background are bypassed (the recording
+  covers its slot edge-to-edge); border, corner radius and shadow still draw on
+  top. The manual `videoPositionY` placement is only consulted while the
+  resolved framing is Fit.
+- `auto` fills only when the source aspect differs from the fitted slot aspect
+  (±0.5%); padding alone does not trigger it. Camera-hidden windows (layout lane
+  `hidden`, silence auto-hide, muted camera track, Show camera off) switch to
+  fill dynamically over the lane's transition timing.
 
 ### 2.3 Checksum
 

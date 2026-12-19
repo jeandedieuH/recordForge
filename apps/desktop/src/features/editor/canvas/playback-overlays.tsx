@@ -45,6 +45,8 @@ interface PlaybackOverlaysProps {
   screenSourceSize?: { width: number; height: number } | null
   /** Hold-to-peek: force the legacy fit framing (full uncropped recording). */
   forceFitFraming?: boolean
+  /** Keystroke event times on the timeline (smart fill typing activity). */
+  typingTimesMs?: readonly number[]
   videoBounds: PlaybackVideoBounds
   isZoomFraming: boolean
   selectedZoomSegment: ManualZoomSegment | null
@@ -63,6 +65,8 @@ interface PlaybackOverlaysProps {
  * straight to the video element's style so it never passes through React at
  * all during playback.
  */
+const EMPTY_TYPING_TIMES: readonly number[] = []
+
 export function PlaybackOverlays({
   timeline,
   cursorEngine,
@@ -72,6 +76,7 @@ export function PlaybackOverlays({
   framingRef,
   screenSourceSize,
   forceFitFraming = false,
+  typingTimesMs = EMPTY_TYPING_TIMES,
   videoBounds,
   isZoomFraming,
   selectedZoomSegment,
@@ -85,9 +90,10 @@ export function PlaybackOverlays({
       resolvePreviewComposition(timeline, playheadMs, {
         cursorEngine,
         sourceSize: screenSourceSize,
+        typingTimesMs,
         forceFitFraming,
       }),
-    [cursorEngine, timeline, playheadMs, screenSourceSize, forceFitFraming],
+    [cursorEngine, timeline, playheadMs, screenSourceSize, typingTimesMs, forceFitFraming],
   )
 
   const cssZoomTransform = useMemo(
@@ -167,21 +173,21 @@ export function PlaybackOverlays({
     return resolveCameraShots(timeline, cursorEngine).length > 0
   }, [blurSetting, timeline, cursorEngine])
 
+  const framingPose = framingActive ? screenFraming.pose : null
+
   const screenMotionBlurStrip = useMemo(() => {
     if (!screenBlurEnabled || isZoomFraming || !composition?.screen.active) return null
-    // Under smart fill the framed view already pans with the cursor; the zoom
-    // shutter strip follows the fitted plate and would not align.
-    if (framingActive) return null
     return resolveScreenMotionBlurStrip(
       timeline,
       playheadMs,
       { width: videoBounds.width, height: videoBounds.height },
       cursorEngine,
+      { framingPose },
     )
   }, [
     screenBlurEnabled,
     isZoomFraming,
-    framingActive,
+    framingPose,
     composition?.screen.active,
     timeline,
     playheadMs,
@@ -193,18 +199,17 @@ export function PlaybackOverlays({
   const cursorMotionBlurSamples = useMemo(() => {
     if (!blurSetting?.enabled || (blurSetting.cursor ?? 0) <= 0) return undefined
     if (!composition?.cursor.active || !cursorEngine) return undefined
-    if (framingActive) return undefined
     const samples = resolveCursorMotionBlurSamples(
       timeline,
       playheadMs,
       cursorEngine,
       { width: videoBounds.width, height: videoBounds.height },
-      { isZoomFraming },
+      { isZoomFraming, framingPose },
     )
     return samples.length > 1 ? samples : undefined
   }, [
     blurSetting,
-    framingActive,
+    framingPose,
     composition?.cursor.active,
     cursorEngine,
     timeline,
@@ -300,6 +305,15 @@ export function PlaybackOverlays({
         strip={screenMotionBlurStrip}
         surfaceRef={surfaceRef}
         videoBounds={videoBounds}
+        framing={
+          framingPose
+            ? {
+                pose: framingPose,
+                canvasWidth: timeline.canvas.width,
+                canvasHeight: timeline.canvas.height,
+              }
+            : null
+        }
         borderRadius={borderRadius}
       />
       {/* Glass Loupe: the lens floats over the screen but under the cursor

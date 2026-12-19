@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react"
-import type { MaskClip, MaskRect } from "@recordforge/contracts"
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
+import type { MaskClip, MaskRect, TimelineState } from "@recordforge/contracts"
+import type { CursorEngine } from "@recordforge/cursor-core"
+import {
+  resolvePreviewComposition,
+  type ScreenFramingPose,
+  type ZoomTransform,
+} from "@recordforge/editor-core"
 import { renderMasksToCanvas } from "../canvas/mask-shader-renderer"
+import { buildPreviewSourceMapping } from "./preview-source-mapping"
 import { usePlayheadMs } from "./use-playback-state"
 
 type WebGLBundle = NonNullable<Parameters<typeof renderMasksToCanvas>[4]["current"]>
@@ -11,6 +18,8 @@ export interface MaskVideoBounds {
   width: number
   height: number
   scale: number
+  /** CSS px per canvas px (falls back to `scale`). */
+  canvasScale?: number
 }
 
 interface MaskPreviewProps {
@@ -19,6 +28,12 @@ interface MaskPreviewProps {
   canvasHeight: number
   videoElement?: HTMLVideoElement | null
   videoBounds?: MaskVideoBounds | null
+  /** Timeline/cursor inputs used to map pixelate samples through smart fill + zoom. */
+  timeline?: TimelineState | null
+  cursorEngine?: CursorEngine | null
+  screenSourceSize?: { width: number; height: number } | null
+  forceFitFraming?: boolean
+  typingTimesMs?: readonly number[]
   selectedClipId?: string | null
   useShaderOptimization?: boolean
   onSelectMask?: (clip: MaskClip) => void
@@ -150,6 +165,8 @@ interface PixelateMaskVisualProps {
   canvasHeight: number
   videoElement?: HTMLVideoElement | null
   videoBounds?: MaskVideoBounds | null
+  framingPose?: ScreenFramingPose | null
+  zoomTransform?: Pick<ZoomTransform, "crop"> | null
   playheadMs: number
 }
 
@@ -164,6 +181,8 @@ function PixelateMaskVisual({
   canvasHeight,
   videoElement,
   videoBounds,
+  framingPose,
+  zoomTransform,
   playheadMs,
 }: PixelateMaskVisualProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -185,39 +204,46 @@ function PixelateMaskVisual({
     const ctx = canvas.getContext("2d")
     if (!ctx) return
 
-    // Position of video in canvas coordinate space
-    let vLeft = 0
-    let vTop = 0
-    let vWidth = canvasWidth
-    let vHeight = canvasHeight
+    // Map canvas space to the raw video frame through the same zoom crop and
+    // smart fill pose the preview video renders with.
+    const mapping = buildPreviewSourceMapping({
+      canvasWidth,
+      canvasHeight,
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      videoBounds: videoBounds ?? {
+        left: 0,
+        top: 0,
+        width: canvasWidth,
+        height: canvasHeight,
+        scale: 1,
+      },
+      framingPose: framingPose ?? null,
+      zoomTransform: zoomTransform ?? null,
+    })
+    const { visible } = mapping
 
-    if (videoBounds && videoBounds.scale > 0 && video.parentElement) {
-      const parentWidth = video.parentElement.clientWidth
-      const scale = parentWidth / canvasWidth
-      if (scale > 0) {
-        vLeft = videoBounds.left / scale
-        vTop = videoBounds.top / scale
-        vWidth = videoBounds.width / scale
-        vHeight = videoBounds.height / scale
-      }
-    }
-
-    // Intersect mask rect with video rect
-    const ix1 = Math.max(rect.x, vLeft)
-    const iy1 = Math.max(rect.y, vTop)
-    const ix2 = Math.min(rect.x + rect.width, vLeft + vWidth)
-    const iy2 = Math.min(rect.y + rect.height, vTop + vHeight)
+    // Intersect mask rect with the visible video region (canvas px).
+    const ix1 = Math.max(rect.x, visible.x)
+    const iy1 = Math.max(rect.y, visible.y)
+    const ix2 = Math.min(rect.x + rect.width, visible.x + visible.width)
+    const iy2 = Math.min(rect.y + rect.height, visible.y + visible.height)
 
     if (ix2 <= ix1 || iy2 <= iy1) {
       ctx.clearRect(0, 0, smallW, smallH)
       return
     }
 
-    // Coordinates in source video element
-    const sx = ((ix1 - vLeft) / vWidth) * video.videoWidth
-    const sy = ((iy1 - vTop) / vHeight) * video.videoHeight
-    const sWidth = ((ix2 - ix1) / vWidth) * video.videoWidth
-    const sHeight = ((iy2 - iy1) / vHeight) * video.videoHeight
+    const clampSourceX = (value: number) => Math.min(video.videoWidth, Math.max(0, value))
+    const clampSourceY = (value: number) => Math.min(video.videoHeight, Math.max(0, value))
+    const sx1 = clampSourceX(mapping.offsetX + ix1 * mapping.scaleX)
+    const sy1 = clampSourceY(mapping.offsetY + iy1 * mapping.scaleY)
+    const sx2 = clampSourceX(mapping.offsetX + ix2 * mapping.scaleX)
+    const sy2 = clampSourceY(mapping.offsetY + iy2 * mapping.scaleY)
+    if (sx2 <= sx1 || sy2 <= sy1) {
+      ctx.clearRect(0, 0, smallW, smallH)
+      return
+    }
 
     // Coordinates on downsampled canvas
     const dx = ((ix1 - rect.x) / rect.width) * smallW
@@ -226,17 +252,19 @@ function PixelateMaskVisual({
     const dHeight = ((iy2 - iy1) / rect.height) * smallH
 
     ctx.imageSmoothingEnabled = false
-    ctx.drawImage(video, sx, sy, sWidth, sHeight, dx, dy, dWidth, dHeight)
+    ctx.drawImage(video, sx1, sy1, sx2 - sx1, sy2 - sy1, dx, dy, dWidth, dHeight)
   }, [
     canvasHeight,
     canvasWidth,
     clip.pixelSize,
+    framingPose,
     rect.height,
     rect.width,
     rect.x,
     rect.y,
     videoBounds,
     videoElement,
+    zoomTransform,
   ])
 
   // Draw on playhead change or geometry update
@@ -280,6 +308,11 @@ export function MaskPreview({
   canvasHeight,
   videoElement,
   videoBounds,
+  timeline,
+  cursorEngine,
+  screenSourceSize,
+  forceFitFraming = false,
+  typingTimesMs,
   selectedClipId,
   useShaderOptimization = false,
   onSelectMask,
@@ -287,6 +320,35 @@ export function MaskPreview({
 }: MaskPreviewProps) {
   // Subscribed internally — playback frames re-render only this mask layer.
   const playheadMs = usePlayheadMs()
+  // Only the pixelate canvas samples the raw video, so it needs the same
+  // framing pose and zoom crop the video DOM is rendered with (WYSIWYG
+  // preview). Redact/blur masks paint over the composited DOM and skip this.
+  const needsFrameMapping = clips.some((clip) => clip.mode === "pixelate" && clip.enabled)
+  const composition = useMemo(
+    () =>
+      timeline && needsFrameMapping
+        ? resolvePreviewComposition(timeline, playheadMs, {
+            cursorEngine,
+            sourceSize: screenSourceSize,
+            typingTimesMs,
+            forceFitFraming,
+          })
+        : null,
+    [
+      timeline,
+      needsFrameMapping,
+      cursorEngine,
+      playheadMs,
+      screenSourceSize,
+      typingTimesMs,
+      forceFitFraming,
+    ],
+  )
+  const framingPose =
+    composition && composition.screen.framing.mode !== "fit"
+      ? composition.screen.framing.pose
+      : null
+  const zoomTransform = composition?.screen.zoomTransform ?? null
   const gestureRef = useRef<MaskGesture | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const webglBundleRef = useRef<WebGLBundle | null>(null) as MutableRefObject<WebGLBundle | null>
@@ -451,6 +513,8 @@ export function MaskPreview({
                 canvasHeight={canvasHeight}
                 videoElement={videoElement}
                 videoBounds={videoBounds}
+                framingPose={framingPose}
+                zoomTransform={zoomTransform}
                 playheadMs={playheadMs}
               />
             ) : null}

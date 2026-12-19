@@ -561,6 +561,59 @@ const borderZoomPlan = {
   ],
 }
 
+// Smart fill (ADR 024): a 16:9 source filling a 9:16 canvas edge-to-edge. The
+// framing window pans and tightens the cover crop across the whole 10 s clip so
+// the compatibility `sendcmd` crop path and the GPU pose sampler are both
+// exercised; both renderers render it, so the pair is a parity row.
+const SMART_FILL_WIDTH = 1080
+const SMART_FILL_HEIGHT = 1920
+const SMART_FILL_MS = 10_000
+const smartFillCoverWidth = (SMART_FILL_WIDTH * (9 / 16)) / WIDTH
+const smartFillKeyframes = Array.from({ length: 11 }, (_, index) => {
+  const zoom = index % 2 === 0 ? 1 : 1.5
+  const width = smartFillCoverWidth / zoom
+  const centerX = 0.5 + 0.25 * Math.sin((index * Math.PI) / 4)
+  const x = Math.min(Math.max(centerX - width / 2, 0), 1 - width)
+  return {
+    timeMs: index * 1_000,
+    sourceX: x,
+    sourceY: (1 - 1 / zoom) / 2,
+    sourceWidth: width,
+    sourceHeight: 1 / zoom,
+    destX: 0,
+    destY: 0,
+    destWidth: SMART_FILL_WIDTH,
+    destHeight: SMART_FILL_HEIGHT,
+  }
+})
+const smartFillPlan = {
+  ...plainPlan({ width: SMART_FILL_WIDTH, height: SMART_FILL_HEIGHT }),
+  durationMs: SMART_FILL_MS,
+  segments: [screenSegment(5_000, 5_000 + SMART_FILL_MS, 0)],
+  screenFraming: {
+    windows: [
+      {
+        startMs: 0,
+        endMs: SMART_FILL_MS,
+        mode: "fill",
+        keyframes: smartFillKeyframes,
+      },
+    ],
+  },
+  audioTracks: [
+    {
+      ...audioTracks[0],
+      segments: [
+        {
+          ...audioTracks[0].segments[0],
+          sourceOutMs: 5_000 + SMART_FILL_MS,
+          outputEndMs: SMART_FILL_MS,
+        },
+      ],
+    },
+  ],
+}
+
 function plainPlan(canvas: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     projectId: "bench-synth",
@@ -606,6 +659,7 @@ const ablations: Array<{
     plan: { ...plainPlan(), overlays: [brollOverlay] },
     extraAssets: { broll: webcamPath },
   },
+  { name: "smart-fill", plan: smartFillPlan },
 ]
 
 // The "all features" plan is unchanged from the original fixture so existing
@@ -812,6 +866,7 @@ const gpuCompatible = new Set([
   "captions",
   "camera",
   "b-roll",
+  "smart-fill",
 ])
 if (longMode) {
   specs.push({

@@ -25,6 +25,7 @@ import {
   overlapsSmartFillWindow,
   resolveFitPose,
   resolveScreenFraming,
+  resolveScreenFramingPlan,
   resolveScreenFramingProgress,
   resolveScreenFramingSettings,
   resolveScreenStageAt,
@@ -794,6 +795,73 @@ describe("buildScreenFramingPlan", () => {
       durationMs: 3_000,
     })
     expect(second).toEqual(first)
+  })
+
+  it("holds the tightened follow-camera zoom while the user is typing", () => {
+    const events: ReturnType<typeof telemetryEvent>[] = []
+    for (let t = 0; t <= 8_000; t += 16) {
+      const moving = t >= 200 && t <= 1_000
+      const x = moving ? 200 + ((t - 200) / 800) * 1_400 : t < 200 ? 200 : 1_600
+      events.push(telemetryEvent(t, x, 540))
+    }
+    const telemetry = makeTelemetry(events)
+    const engine = createCursorEngine(telemetry)
+    const state = makeState({ durationMs: 8_000 })
+    const quiet = buildScreenFramingPlan({
+      state,
+      sourceSize: SOURCE_16_9,
+      cursorEngine: engine,
+      durationMs: 8_000,
+    })
+    const typing = buildScreenFramingPlan({
+      state,
+      sourceSize: SOURCE_16_9,
+      cursorEngine: engine,
+      durationMs: 8_000,
+      typingTimesMs: [2_000, 2_800, 3_600, 4_000],
+    })
+    const coverWidth = coverCropSize(SOURCE_16_9, 9 / 16).width / 1920
+    const widthAt = (plan: typeof quiet, timeMs: number) =>
+      evaluateScreenFramingAt(plan.windows, timeMs)?.source.width ?? spanMissing()
+    // By 4 s the idle camera has relaxed without typing events.
+    expect(widthAt(quiet, 4_000)).toBeGreaterThan(coverWidth * 0.97)
+    // Typing at 3.6-4.0 s keeps the zoom tightened.
+    expect(widthAt(typing, 4_000)).toBeLessThan(coverWidth * 0.9)
+  })
+
+  it("caches the plan across unrelated edits and invalidates framing-relevant ones", () => {
+    const state = makeState()
+    const sourceSize = SOURCE_16_9
+    const first = resolveScreenFramingPlan({ state, sourceSize })
+    expect(first.windows).toHaveLength(1)
+
+    const unrelated = structuredClone(state)
+    unrelated.canvas.background = "#101010"
+    unrelated.tracks.push({
+      id: "captions",
+      kind: "captions",
+      name: "Captions",
+      muted: false,
+      locked: false,
+      solo: false,
+      volume: 1,
+      clips: [],
+    })
+    expect(resolveScreenFramingPlan({ state: unrelated, sourceSize })).toBe(first)
+
+    const intensity = structuredClone(state)
+    intensity.canvas.screenFraming = framing("auto", 1.9)
+    // A different intensity changes the follow-camera zoom, so it must rebuild.
+    expect(resolveScreenFramingPlan({ state: intensity, sourceSize })).not.toBe(first)
+
+    const stateWithTyping = structuredClone(state)
+    expect(
+      resolveScreenFramingPlan({
+        state: stateWithTyping,
+        sourceSize,
+        typingTimesMs: [1_000],
+      }),
+    ).not.toBe(first)
   })
 
   it("returns no windows for an invalid source size or zero-duration timeline", () => {

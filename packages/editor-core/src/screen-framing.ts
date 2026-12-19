@@ -1338,7 +1338,8 @@ export interface ResolveScreenFramingInput {
   forceFit?: boolean
 }
 
-const planCache = new WeakMap<TimelineState, Map<string, ScreenFramingPlan>>()
+const PLAN_CACHE_LIMIT = 8
+const planCache = new Map<string, ScreenFramingPlan>()
 const objectIds = new WeakMap<object, number>()
 let nextObjectId = 1
 
@@ -1362,26 +1363,79 @@ function typingSignature(typingTimesMs: readonly number[] | undefined): string {
   return `${typingTimesMs.length}:${hash}`
 }
 
-function getCachedScreenFramingPlan(input: {
-  state: TimelineState
-  sourceSize: ScreenSourceSize
-  cursorEngine: CursorEngine | null | undefined
-  typingTimesMs: readonly number[] | undefined
-}): ScreenFramingPlan {
+interface FramingStateKey {
+  signature: string
+  durationMs: number
+}
+
+const stateKeyCache = new WeakMap<TimelineState, FramingStateKey>()
+
+/**
+ * Signature of the timeline state `buildScreenFramingPlan` reads — canvas
+ * framing/stage fields, screen/camera/cursor clips and the camera-layout lane.
+ * Unrelated edits (captions, annotations, audio, markers …) keep the signature
+ * stable, so the follow-camera simulation is reused instead of rebuilt for
+ * every timeline change. Cached per state object so playhead ticks stay O(1).
+ */
+function framingStateKey(state: TimelineState): FramingStateKey {
+  const cached = stateKeyCache.get(state)
+  if (cached) return cached
+  const tracks = state.tracks
+    .filter(
+      (track) => track.kind === "screen" || track.kind === "camera" || track.kind === "cursor",
+    )
+    .map((track) => ({ kind: track.kind, muted: track.muted, clips: track.clips }))
+  const signature = JSON.stringify({
+    canvas: {
+      width: state.canvas.width,
+      height: state.canvas.height,
+      fps: state.canvas.fps,
+      padding: state.canvas.padding,
+      aspectRatio: state.canvas.aspectRatio,
+      videoPositionY: state.canvas.videoPositionY,
+      screenFraming: state.canvas.screenFraming ?? null,
+      cursorSettings: state.canvas.cursorSettings ?? null,
+    },
+    tracks,
+    cameraLayouts: state.cameraLayouts ?? null,
+  })
+  const key: FramingStateKey = { signature, durationMs: getTotalDuration(state) }
+  stateKeyCache.set(state, key)
+  return key
+}
+
+/**
+ * Cached plan entry point for the preview and the render plan. The cache key
+ * hashes the framing-relevant state plus source size, cursor engine and typing
+ * times, so timeline edits that do not touch framing reuse the simulated plan.
+ */
+export function resolveScreenFramingPlan(input: BuildScreenFramingPlanInput): ScreenFramingPlan {
+  if (!isValidSourceSize(input.sourceSize)) return { windows: [] }
+  const settings = resolveScreenFramingSettings(input.state.canvas)
+  if (settings.mode === "off") return { windows: [] }
+  const stateKey = framingStateKey(input.state)
+  const durationMs = Math.max(0, input.durationMs ?? stateKey.durationMs)
+  if (durationMs <= 0) return { windows: [] }
   const key = [
+    stateKey.signature,
     `${input.sourceSize.width}x${input.sourceSize.height}`,
     objectId(input.cursorEngine ?? null),
     typingSignature(input.typingTimesMs),
-  ].join(":")
-  let cache = planCache.get(input.state)
-  if (!cache) {
-    cache = new Map()
-    planCache.set(input.state, cache)
+    `d${durationMs}`,
+  ].join("|")
+  const cached = planCache.get(key)
+  if (cached) {
+    // Refresh LRU position.
+    planCache.delete(key)
+    planCache.set(key, cached)
+    return cached
   }
-  const cached = cache.get(key)
-  if (cached) return cached
-  const plan = buildScreenFramingPlan(input)
-  cache.set(key, plan)
+  const plan = buildScreenFramingPlan({ ...input, durationMs })
+  planCache.set(key, plan)
+  if (planCache.size > PLAN_CACHE_LIMIT) {
+    const oldest = planCache.keys().next().value
+    if (oldest !== undefined) planCache.delete(oldest)
+  }
   return plan
 }
 
@@ -1422,7 +1476,7 @@ export function resolveScreenFraming(input: ResolveScreenFramingInput): Resolved
     }
   }
 
-  const plan = getCachedScreenFramingPlan({
+  const plan = resolveScreenFramingPlan({
     state,
     sourceSize,
     cursorEngine: input.cursorEngine,

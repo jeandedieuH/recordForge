@@ -554,13 +554,6 @@ pub(crate) fn plan_limitations(
         reasons.push("timeline has no video segments".into());
     }
 
-    // Smart fill (ADR 024): the compatibility renderer consumes the plan's
-    // framing windows; the GPU compositor does not sample them yet, so keep
-    // these plans on the renderer that actually renders the fill.
-    if plan.screen_framing.is_some() {
-        reasons.push("smart fill screen framing is not on the GPU compositor yet".into());
-    }
-
     reasons
 }
 
@@ -724,13 +717,39 @@ pub(crate) fn render_timeline_on_gpu(
         window.first_frame,
         window.frame_count,
     );
-    let detail_scale = if detail.is_active() {
+    let zoom_detail_scale = if detail.is_active() {
         (detail.width as f64 / frame.rect.2.max(1.0)).max(1.0)
     } else {
         1.0
     };
+    // Smart fill (ADR 024): the follow-cursor crop samples a narrow slice of
+    // the source, so a canvas-resolution plane would upscale that slice from
+    // already-downscaled pixels. Decode at source resolution (r = source px per
+    // content px) while framing is planned, so the framed sample carries the
+    // same detail the compatibility renderer's native-resolution crop does.
+    let framing_detail_scale = if plan.screen_framing.is_some() {
+        (source_size.0 as f64 / frame.rect.2.max(1.0))
+            .max(source_size.1 as f64 / frame.rect.3.max(1.0))
+            .max(1.0)
+    } else {
+        1.0
+    };
+    let detail_scale = zoom_detail_scale.max(framing_detail_scale);
     let (plane, content) = detail_plane_layout(width, height, frame.rect, detail_scale);
     let detail_active = plane != (width, height);
+    // FFmpeg's `scale=...:force_original_aspect_ratio=decrease` fits the source
+    // inside `content` and centres it; when the even-rounded content aspect
+    // differs from the source (e.g. a framing detail plane), the picture sits
+    // inside `content` with a small margin. The shader maps source UV onto the
+    // decoded picture rect, so use the exact fitted rect rather than `content`.
+    let picture = fitted_plane_picture(content, source_size);
+    let framing_track =
+        plan.screen_framing
+            .as_ref()
+            .map(|framing| super::screen_framing::ScreenFramingTrack {
+                framing: framing.clone(),
+                fit_rect: frame.rect,
+            });
     let plate_runtimes = build_overlay_runtime(
         plan,
         project_id,
@@ -738,8 +757,9 @@ pub(crate) fn render_timeline_on_gpu(
         settings,
         canvas,
         &frame,
-        detail_active.then_some((content.2, content.3)),
+        detail_active.then_some((picture.2, picture.3)),
         shared,
+        framing_track,
     )?
     .unwrap_or_default();
     let (spec, mask_schedules) = compositor_spec(plan, canvas, plate_runtimes.first())?;
@@ -766,7 +786,7 @@ pub(crate) fn render_timeline_on_gpu(
         width,
         height,
         plane,
-        Some(content),
+        Some(picture),
         &frame,
         &spec,
         detail.sharpening as f32,
@@ -1122,9 +1142,24 @@ pub(crate) fn render_timeline_on_gpu(
 
             let mut dest = frame.dest_rect(output_ms);
             let mut side_by_side = frame.side_by_side_at(output_ms);
-            // Camera layout lane (#5): a side-by-side window moves the screen
-            // into its own slot, interpolated per frame.
-            if let Some(rect) = screen_layout_rect_at(plan, output_ms) {
+            // Smart fill (ADR 024): inside framing windows the plan's pose is
+            // authoritative — its destination rect already carries the split
+            // slot / camera-hide animation; outside them the legacy layout
+            // logic applies.
+            let framing_pose = plan.screen_framing.as_ref().and_then(|framing| {
+                super::screen_framing::evaluate_screen_framing(framing, output_ms)
+            });
+            if let Some(pose) = &framing_pose {
+                dest = (
+                    pose.dest.x,
+                    pose.dest.y,
+                    pose.dest.width.max(1.0),
+                    pose.dest.height.max(1.0),
+                );
+                side_by_side = false;
+            } else if let Some(rect) = screen_layout_rect_at(plan, output_ms) {
+                // Camera layout lane (#5): a side-by-side window moves the screen
+                // into its own slot, interpolated per frame.
                 dest = rect;
                 side_by_side = false;
             }
@@ -1206,9 +1241,12 @@ pub(crate) fn render_timeline_on_gpu(
                 })
                 .flatten();
             // Identity-zoom frames never reach a shader unless a layer, mask,
-            // canvas treatment, motion blur or lens needs one.
+            // canvas treatment, motion blur or lens needs one. Framed frames
+            // always compose: the copied decode plane holds the fitted source,
+            // not the framing crop.
             let bypass = !detail_active
                 && has_screen
+                && framing_pose.is_none()
                 && camera::zoom_transform_is_identity(&state, width, height)
                 && blur.is_none()
                 && frame.is_plain(width, height)
@@ -1225,12 +1263,16 @@ pub(crate) fn render_timeline_on_gpu(
                 composed_frames += 1;
                 compositor::Frame::Compose(compositor::Nv12Frame { data: decoded })
             };
+            let framing_request = framing_pose
+                .as_ref()
+                .map(|pose| framing_frame_request(pose, dest, &state, width, height, source_size));
             let request = compositor::FrameRequest {
                 crop: if bypass {
                     FULL_FRAME
                 } else {
-                    zoom_crop(&state, width, height, content)
+                    zoom_crop(&state, width, height, picture)
                 },
+                framing: framing_request,
                 dest,
                 has_screen,
                 radius: frame.radius,
@@ -1499,6 +1541,7 @@ fn build_overlay_runtime(
     frame: &compositor::CanvasFrame,
     detail_content_size: Option<(f64, f64)>,
     shared: &CompositionShared,
+    framing: Option<super::screen_framing::ScreenFramingTrack>,
 ) -> Result<Option<Vec<OverlayRuntime>>> {
     let has_cursor = plan
         .cursor_effects
@@ -1516,6 +1559,8 @@ fn build_overlay_runtime(
     if !has_cursor && !has_items && !has_keys {
         return Ok(None);
     }
+    // Framed frames map cursors through the pose (+ canvas-space zoom); legacy
+    // frames outside framing windows keep these layout/side-by-side windows.
     let screen_windows = cursor_screen_windows(plan, frame);
     let mut renderers = super::build_cursor_renderers(
         plan,
@@ -1525,7 +1570,7 @@ fn build_overlay_runtime(
         frame.rect,
         screen_windows,
         shared,
-        None,
+        framing,
     )?;
     if let Some((detail_w, detail_h)) = detail_content_size {
         for (_, _, renderer) in &mut renderers {
@@ -2183,6 +2228,66 @@ fn zoom_crop(
         width: w,
         height: h,
     }
+}
+
+/// Smart fill (ADR 024) frame request: the pose's normalized source sub-rect
+/// plus the user zoom crop re-expressed in destination-local (framed content)
+/// uv space. Crop coordinates are computed in canvas space (matching the
+/// preview and the cursor renderer), so zoom segments compound on the filled
+/// view; for a full-canvas fill the fractions equal the legacy crop directly.
+fn framing_frame_request(
+    pose: &super::screen_framing::ScreenFramingPose,
+    dest: (f64, f64, f64, f64),
+    state: &camera::ZoomTransformState,
+    canvas_width: u32,
+    canvas_height: u32,
+    source_size: (u32, u32),
+) -> compositor::FramingFrame {
+    let full_canvas = (0.0, 0.0, canvas_width as f64, canvas_height as f64);
+    let crop = zoom_crop(state, canvas_width, canvas_height, full_canvas);
+    let dest_w = dest.2.max(1.0);
+    let dest_h = dest.3.max(1.0);
+    let width = (crop.width as f64 / dest_w).clamp(0.0, 1.0);
+    let height = (crop.height as f64 / dest_h).clamp(0.0, 1.0);
+    let x = ((crop.x as f64 - dest.0) / dest_w).clamp(0.0, 1.0 - width);
+    let y = ((crop.y as f64 - dest.1) / dest_h).clamp(0.0, 1.0 - height);
+    // Quantise the source sub-rect to the same even source-pixel grid the
+    // compatibility renderer's `crop@sf` uses, so both renderers sample the
+    // exact same source pixels (raw crop dimensions are even for NV12).
+    let (src_x, src_y, src_w, src_h) =
+        super::screen_framing::framing_source_crop_px(pose, source_size);
+    let source_w = source_size.0.max(2) as f64;
+    let source_h = source_size.1.max(2) as f64;
+    compositor::FramingFrame {
+        source: [
+            (src_x as f64 / source_w) as f32,
+            (src_y as f64 / source_h) as f32,
+            (src_w as f64 / source_w) as f32,
+            (src_h as f64 / source_h) as f32,
+        ],
+        crop: [x as f32, y as f32, width as f32, height as f32],
+    }
+}
+
+/// Rect the FFmpeg decode pass actually paints after its
+/// `scale=W:H:force_original_aspect_ratio=decrease:force_divisible_by=2` step
+/// inside the plane `content` rect (centred with integer pad offsets).
+/// Mirrors the scale filter's even rounding so `composite.wgsl` samples the
+/// exact decoded source pixels.
+fn fitted_plane_picture(content: (f64, f64, f64, f64), source: (u32, u32)) -> (f64, f64, f64, f64) {
+    let (cx, cy, cw, ch) = content;
+    let source_w = source.0.max(1) as f64;
+    let source_h = source.1.max(1) as f64;
+    let fit = (cw / source_w).min(ch / source_h);
+    let even_round = |value: f64| -> f64 { (value / 2.0).round().max(1.0) * 2.0 };
+    let iw = even_round(source_w * fit).min(cw.max(2.0));
+    let ih = even_round(source_h * fit).min(ch.max(2.0));
+    // FFmpeg's `pad` rounds odd x/y down to the chroma grid on yuv420p, so
+    // the centred picture sits on even plane coordinates.
+    let even_floor = |value: f64| -> f64 { ((value.max(0.0) as u32) & !1) as f64 };
+    let x = even_floor(cx + ((cw - iw) / 2.0).floor());
+    let y = even_floor(cy + ((ch - ih) / 2.0).floor());
+    (x, y, iw, ih)
 }
 
 /// Maximum single-axis dimension for the GPU zoom detail plane (stays within
@@ -3652,6 +3757,28 @@ mod tests {
     }
 
     #[test]
+    fn fitted_plane_picture_matches_ffmpeg_scale_rounding() {
+        // Source 480x270 into a 482x270 framing detail plane: the decode pass
+        // scales 1:1, pad requests x=23 and yuv420p chroma alignment lands it
+        // on the even coordinate 22.
+        assert_eq!(
+            fitted_plane_picture((22.0, 332.0, 482.0, 270.0), (480, 270)),
+            (22.0, 332.0, 480.0, 270.0)
+        );
+        // Exact-aspect content stays put.
+        assert_eq!(
+            fitted_plane_picture((0.0, 0.0, 1920.0, 1080.0), (1920, 1080)),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        // 480x270 scaled to 263.1x148 rounds up to the nearest even 264 (the
+        // scale filter's force_divisible_by=2 rounding), filling the content.
+        assert_eq!(
+            fitted_plane_picture((12.0, 12.0, 264.0, 148.0), (480, 270)),
+            (12.0, 12.0, 264.0, 148.0)
+        );
+    }
+
+    #[test]
     fn detail_plane_layout_rounds_up_to_nv12_grid_and_caps_texture_dim() {
         // 1) Regression: padding == 0 with detail_scale = 2150 / 1920 produces
         //    even content.width = 2150 (% 4 == 2). Plane must round UP to 2152
@@ -3691,5 +3818,264 @@ mod tests {
         assert!(capped_plane.1 <= MAX_DETAIL_PLANE_DIM);
         assert!(capped_plane.0 as f64 >= capped_content.0 + capped_content.2);
         assert!(capped_plane.1 as f64 >= capped_content.1 + capped_content.3);
+    }
+
+    #[test]
+    fn smart_fill_plans_stay_gpu_compatible() {
+        let mut plan = plan_with_canvas(gated_canvas());
+        let fill = (0.0, 0.0, 1920.0, 1080.0);
+        plan.screen_framing = Some(crate::exports::RenderPlanScreenFraming {
+            windows: vec![crate::exports::RenderPlanScreenFramingWindow {
+                start_ms: 0,
+                end_ms: 3_000,
+                mode: "fill".into(),
+                keyframes: vec![
+                    crate::exports::RenderPlanScreenFramingKeyframe {
+                        time_ms: 0,
+                        source_x: 0.1,
+                        source_y: 0.0,
+                        source_width: 0.8,
+                        source_height: 1.0,
+                        dest_x: fill.0,
+                        dest_y: fill.1,
+                        dest_width: fill.2,
+                        dest_height: fill.3,
+                    },
+                    crate::exports::RenderPlanScreenFramingKeyframe {
+                        time_ms: 3_000,
+                        source_x: 0.1,
+                        source_y: 0.0,
+                        source_width: 0.8,
+                        source_height: 1.0,
+                        dest_x: fill.0,
+                        dest_y: fill.1,
+                        dest_width: fill.2,
+                        dest_height: fill.3,
+                    },
+                ],
+            }],
+        });
+        assert!(
+            limitations(&plan).is_empty(),
+            "framing plans must be GPU compatible: {:?}",
+            limitations(&plan)
+        );
+    }
+
+    #[test]
+    fn framing_frame_request_keeps_crop_destination_local() {
+        let full = crate::exports::RenderCropFloat {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let pose = crate::exports::screen_framing::ScreenFramingPose {
+            source: crate::exports::screen_framing::ScreenFramingSourceRect {
+                x: 0.2,
+                y: 0.0,
+                width: 0.4,
+                height: 1.0,
+            },
+            dest: full.clone(),
+        };
+        let canvas_dest = (0.0, 0.0, 1920.0, 1080.0);
+
+        // Identity zoom: the full framed content with no crop offset.
+        let identity = camera::ZoomTransformState {
+            progress: 0.0,
+            scale: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
+            crop_w: 1920.0,
+            crop_h: 1080.0,
+        };
+        let frame = framing_frame_request(&pose, canvas_dest, &identity, 1920, 1080, (1920, 1080));
+        assert_eq!(frame.source, [0.2, 0.0, 0.4, 1.0]);
+        assert_eq!(frame.crop, [0.0, 0.0, 1.0, 1.0]);
+
+        // 2× zoom on the canvas centre: the crop fractions are relative to the
+        // framed destination, matching the legacy content-UV crop space.
+        let zoomed = camera::ZoomTransformState {
+            progress: 1.0,
+            scale: 2.0,
+            crop_x: 480.0,
+            crop_y: 270.0,
+            crop_w: 960.0,
+            crop_h: 540.0,
+        };
+        let frame = framing_frame_request(&pose, canvas_dest, &zoomed, 1920, 1080, (1920, 1080));
+        assert_eq!(frame.crop, [0.25, 0.25, 0.5, 0.5]);
+
+        // A split-slot destination still fills its own rect with identity zoom.
+        let slot = (0.0, 0.0, 960.0, 1080.0);
+        let frame = framing_frame_request(&pose, slot, &identity, 1920, 1080, (1920, 1080));
+        assert_eq!(frame.crop, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// End-to-end GPU smart fill: a 16:9 recording on a 9:16 canvas fills the
+    /// canvas with the centred cover band, and the GPU frame agrees with the
+    /// compatibility renderer's frame for the same plan.
+    #[test]
+    fn test_gpu_smart_fill_matches_compat_full_bleed_cover() {
+        let Ok(ffmpeg_path) = crate::media::resolve_executable("ffmpeg") else {
+            return;
+        };
+        let Ok(ffprobe_path) = crate::media::resolve_executable("ffprobe") else {
+            return;
+        };
+        let ffmpeg = ffmpeg_path.to_string_lossy().to_string();
+        let shared = CompositionShared::new(Some(&ffprobe_path));
+        let dir = std::env::temp_dir().join(format!("rf-gpu-smart-fill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let screen = dir.join("screen.mp4");
+        let source_filter = "color=c=black:s=640x360:r=10:d=1,\
+drawbox=x=0:y=0:w=214:h=360:color=red:t=fill,\
+drawbox=x=214:y=0:w=212:h=360:color=green:t=fill,\
+drawbox=x=426:y=0:w=214:h=360:color=blue:t=fill";
+        let status = crate::process::create_command(&ffmpeg)
+            .args(["-y", "-f", "lavfi", "-i", source_filter])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&screen)
+            .status()
+            .expect("generate fixture");
+        assert!(status.success(), "fixture generation failed");
+
+        let mut canvas = gated_canvas();
+        canvas.width = 360;
+        canvas.height = 640;
+        canvas.fps = 10;
+        canvas.background = "#000000".into();
+        let mut plan = plan_with_canvas(canvas.clone());
+        plan.duration_ms = 1_000;
+        plan.segments[0].source_out_ms = 1_000;
+        plan.segments[0].output_end_ms = 1_000;
+        plan.segments[0].source_width = Some(640);
+        plan.segments[0].source_height = Some(360);
+        let cover_width = (360.0 * 9.0 / 16.0) / 640.0;
+        let cover_x = (1.0 - cover_width) / 2.0;
+        let fill = (0.0, 0.0, 360.0, 640.0);
+        let keyframe = |time_ms: u64| crate::exports::RenderPlanScreenFramingKeyframe {
+            time_ms,
+            source_x: cover_x,
+            source_y: 0.0,
+            source_width: cover_width,
+            source_height: 1.0,
+            dest_x: fill.0,
+            dest_y: fill.1,
+            dest_width: fill.2,
+            dest_height: fill.3,
+        };
+        plan.screen_framing = Some(crate::exports::RenderPlanScreenFraming {
+            windows: vec![crate::exports::RenderPlanScreenFramingWindow {
+                start_ms: 0,
+                end_ms: 1_000,
+                mode: "fill".into(),
+                keyframes: vec![keyframe(0), keyframe(1_000)],
+            }],
+        });
+
+        let mut asset_paths = HashMap::new();
+        asset_paths.insert("screen".to_string(), screen);
+
+        let mut export = settings();
+        export.codec = "h264".into();
+        export.container = "mp4".into();
+        export.encoder = "software".into();
+        export.renderer = "gpu".into();
+        let choice = resolve_renderer("gpu", &plan, &export, &shared, &asset_paths);
+        assert_eq!(choice.renderer, ExportRenderer::Gpu, "{:?}", choice.reason);
+
+        let gpu_output = dir.join("gpu.mp4");
+        let result = render_timeline_on_gpu(
+            &ffmpeg,
+            &gpu_output,
+            &plan,
+            "gpu-smart-fill",
+            &asset_paths,
+            &export,
+            ExportEncoder::Software,
+            Arc::new(AtomicBool::new(false)),
+            &|_| {},
+            None,
+            &shared,
+            None,
+        );
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // No usable adapter on this machine: skip, like other GPU tests.
+                eprintln!("skipping GPU smart fill e2e: {error}");
+                return;
+            }
+        };
+        let _ = outcome;
+        assert!(gpu_output.is_file(), "GPU smart fill output missing");
+
+        // Same plan through the compatibility renderer for parity.
+        let compat_output = dir.join("compat.mp4");
+        let mut compat_export = export.clone();
+        compat_export.renderer = "compatibility".into();
+        super::super::render_timeline_composition(
+            &ffmpeg,
+            &compat_output,
+            &plan,
+            "gpu-smart-fill",
+            &asset_paths,
+            &compat_export,
+            ExportEncoder::Software,
+            Arc::new(AtomicBool::new(false)),
+            &|_| {},
+            None,
+            Some(&ffprobe_path),
+        )
+        .expect("compatibility smart fill render");
+
+        let frame_at = |path: &std::path::Path| -> Vec<u8> {
+            let output = crate::process::create_command(&ffmpeg)
+                .args(["-loglevel", "error", "-ss", "0.5", "-i"])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ])
+                .output()
+                .expect("decode one output frame");
+            assert!(output.status.success(), "frame readback failed");
+            assert_eq!(output.stdout.len(), 360 * 640 * 3);
+            output.stdout
+        };
+        let gpu_frame = frame_at(&gpu_output);
+        let compat_frame = frame_at(&compat_output);
+        let pixel = |frame: &[u8], x: usize, y: usize| -> (u8, u8, u8) {
+            let offset = (y * 360 + x) * 3;
+            (frame[offset], frame[offset + 1], frame[offset + 2])
+        };
+        let is_green = |p: (u8, u8, u8)| p.1 > 90 && p.0 < 80 && p.2 < 80;
+        for (x, y) in [(5usize, 5usize), (180, 40), (180, 320), (350, 630)] {
+            let sample = pixel(&gpu_frame, x, y);
+            assert!(
+                is_green(sample),
+                "GPU smart fill should cover ({x},{y}) with the green band, got {sample:?}"
+            );
+        }
+        // GPU vs compat parity: both flat-colour renders should agree tightly
+        // (only encoder noise and resample differences remain).
+        let total_abs_diff: u64 = gpu_frame
+            .iter()
+            .zip(compat_frame.iter())
+            .map(|(left, right)| (*left as i32 - *right as i32).unsigned_abs() as u64)
+            .sum();
+        let mean_abs_diff = total_abs_diff as f64 / gpu_frame.len() as f64;
+        assert!(
+            mean_abs_diff < 10.0,
+            "GPU and compatibility smart fill frames diverge: mean abs diff {mean_abs_diff:.2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

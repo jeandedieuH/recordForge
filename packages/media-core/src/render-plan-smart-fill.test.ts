@@ -6,6 +6,7 @@ import {
   type ProjectAsset,
   type TimelineState,
 } from "@recordforge/domain"
+import { createCursorEngine, normalizeCursorTelemetry } from "@recordforge/cursor-core"
 import { buildRenderPlan } from "./render-plan"
 
 const now = "2026-12-01T00:00:00Z"
@@ -213,6 +214,75 @@ describe("buildRenderPlan smart fill", () => {
     if (!result.ok) return
     expect(result.value.screenFraming?.windows).toHaveLength(1)
     expect(result.value.zoomSegments).toHaveLength(0)
+  })
+
+  it("passes typing activity times into the smart fill follow-camera", () => {
+    const state = makeTimeline({
+      canvas: { cursorSettings: { ...defaultCursorSettings, smoothMovement: false } },
+    })
+    const events = Array.from({ length: 501 }, (_, index) => {
+      const tMs = index * 16
+      const moving = tMs >= 200 && tMs <= 1_000
+      const x = moving ? 200 + ((tMs - 200) / 800) * 1_400 : tMs < 200 ? 200 : 1_600
+      return {
+        tMs,
+        rawX: Math.round(x),
+        rawY: 540,
+        sourceX: x,
+        sourceY: 540,
+        buttons: { left: false, right: false, middle: false, x1: false, x2: false },
+        buttonEvent: "none" as const,
+        visible: true,
+        shapeId: "arrow",
+        shapeChanged: false,
+      }
+    })
+    const telemetry = normalizeCursorTelemetry({
+      schemaVersion: 1,
+      recordingId: "rec-1",
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      sampleRateHz: 60,
+      events,
+    })
+    const cursorEngine = createCursorEngine(telemetry)
+    const sourceWidthAt = (
+      result: ReturnType<typeof buildRenderPlan>,
+      timeMs: number,
+    ): number | undefined => {
+      if (!result.ok) return undefined
+      const keys = result.value.screenFraming?.windows[0]?.keyframes ?? []
+      const first = keys[0]
+      const last = keys[keys.length - 1]
+      if (!first || !last) return undefined
+      if (timeMs <= first.timeMs) return first.sourceWidth
+      if (timeMs >= last.timeMs) return last.sourceWidth
+      for (let index = 1; index < keys.length; index++) {
+        const from = keys[index - 1]!
+        const to = keys[index]!
+        if (timeMs <= to.timeMs) {
+          const alpha = (timeMs - from.timeMs) / Math.max(1e-6, to.timeMs - from.timeMs)
+          return from.sourceWidth + (to.sourceWidth - from.sourceWidth) * alpha
+        }
+      }
+      return last.sourceWidth
+    }
+    const quiet = buildRenderPlan({
+      state,
+      projectId: state.id,
+      assets: [screenAsset()],
+      cursorEngine,
+    })
+    const typing = buildRenderPlan({
+      state,
+      projectId: state.id,
+      assets: [screenAsset()],
+      cursorEngine,
+      typingTimesMs: [2_000, 2_800, 3_600, 4_000],
+    })
+    const coverWidth = (1080 * (9 / 16)) / 1920
+    expect(sourceWidthAt(quiet, 4_000)).toBeGreaterThan(coverWidth * 0.97)
+    expect(sourceWidthAt(typing, 4_000)).toBeLessThan(coverWidth * 0.9)
   })
 
   it("clips framing windows to a selected export range", () => {

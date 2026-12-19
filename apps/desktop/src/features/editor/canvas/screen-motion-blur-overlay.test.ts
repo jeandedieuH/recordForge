@@ -462,6 +462,37 @@ describe("ScreenMotionBlurOverlay", () => {
     expect(ctx2dFallback.drawImageCalls).toBeGreaterThan(0)
   })
 
+  it("maps shutter taps through the smart fill framing pose on the canvas2d fallback", () => {
+    const failingGl = createMockGl({ throwOnUpload: true })
+    const glCanvas = createMockCanvas(failingGl, createMockCtx2d())
+    const ctx2dFallback = createMockCtx2d()
+    const canvas2dElement = createMockCanvas(null, ctx2dFallback)
+
+    const harness = mountWithHarness(
+      {
+        enabled: true,
+        strip: sampleStrip,
+        surfaceRef: createSurfaceRef(),
+        videoBounds: { left: 0, top: 0, width: 540, height: 960, scale: 0.5, canvasScale: 0.5 },
+        framing: {
+          pose: {
+            source: { x: 0.25, y: 0, width: 0.5, height: 1 },
+            dest: { x: 0, y: 0, width: 1080, height: 1920 },
+          },
+          canvasWidth: 1080,
+          canvasHeight: 1920,
+        },
+      },
+      (key) => (key === "canvas2d" ? canvas2dElement : glCanvas),
+    )
+
+    const el = harness.flush()
+    expect(el?.key).toBe("canvas2d")
+    expect(glCanvas.contextRequests.some((request) => request.type === "webgl")).toBe(true)
+    // Framing maps the strip's taps to valid source rects and draws them.
+    expect(ctx2dFallback.drawImageCalls).toBeGreaterThan(0)
+  })
+
   it("switches to a remounted canvas2d element cleanly when webglcontextlost fires", () => {
     const gl = createMockGl()
     const glCanvas = createMockCanvas(gl, createMockCtx2d())

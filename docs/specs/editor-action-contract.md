@@ -83,6 +83,13 @@ histories: applied transforms are migrated to a frame and re-mirrored.
 geometry — aspect-ratio changes rebuild `auto` frames via
 `reconcileCameraFramesForCanvas` and `pinned` frames are never touched.
 
+`update-canvas` also accepts `screenFraming` (ADR 024): the full settings
+object `{ mode: "auto" | "on" | "off", intensity: 1..2 }` replaces the canvas
+block in one step (Smart fill switch commits once; the intensity slider sends
+one command per change). It never triggers zoom or camera-frame reconciliation
+and is not cleared by "Reset Canvas to 1080p" — the reset explicitly leaves the
+framing block untouched.
+
 ### 3.3 Atomicity rules
 
 1. The command preflight collects every participating track and item.

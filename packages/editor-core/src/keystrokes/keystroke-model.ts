@@ -4,6 +4,7 @@ import type {
   KeystrokeModifier,
   KeystrokeModifierStyle,
   KeystrokePlatform,
+  TimelineState,
 } from "@recordforge/contracts"
 
 /**
@@ -71,6 +72,36 @@ export function normalizeKeystrokeEvents(
   }
   out.sort((a, b) => a.tMs - b.tMs)
   return out
+}
+
+/**
+ * Map keystroke events (recorded in the screen source clock) onto timeline
+ * time through the screen track clips. Events on trimmed-away source ranges are
+ * dropped; a source range shown in several clips yields one time per clip, so
+ * duplicated screens keep their typing activity aligned.
+ */
+export function resolveKeystrokeTimelineTimes(
+  state: TimelineState,
+  events: readonly Pick<KeystrokeEvent, "tMs">[],
+): number[] {
+  if (events.length === 0) return []
+  const screenClips = state.tracks
+    .filter((track) => track.kind === "screen")
+    .flatMap((track) => track.clips)
+    .filter((clip) => clip.durationMs > 0)
+  if (screenClips.length === 0) return []
+  const times: number[] = []
+  for (const event of events) {
+    if (!Number.isFinite(event.tMs)) continue
+    for (const clip of screenClips) {
+      if (event.tMs < clip.sourceInMs || event.tMs > clip.sourceOutMs) continue
+      // Mirror `timelineToSource` / `timelineToSourceForTrack` so the inverse
+      // matches the preview's playhead → source mapping.
+      const speed = Number.isFinite(clip.speed) && clip.speed > 0 ? clip.speed : 1
+      times.push(clip.startMs + (event.tMs - clip.sourceInMs) / speed)
+    }
+  }
+  return times.sort((left, right) => left - right)
 }
 
 const MODIFIER_TEXT: Record<KeystrokeModifier, Record<KeystrokePlatform, string>> = {

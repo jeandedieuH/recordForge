@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { motionBlurTapWeight, type ScreenMotionBlurStrip } from "@recordforge/editor-core"
+import {
+  motionBlurTapWeight,
+  type ScreenFramingPose,
+  type ScreenMotionBlurStrip,
+} from "@recordforge/editor-core"
 import type { PlaybackVideoBounds } from "./playback-overlays"
+
+export interface ScreenMotionBlurFraming {
+  pose: ScreenFramingPose
+  canvasWidth: number
+  canvasHeight: number
+}
 
 export interface ScreenMotionBlurOverlayProps {
   /** Whether zoom or pan motion blur is enabled on a timeline with zoom shots. */
@@ -10,6 +20,8 @@ export interface ScreenMotionBlurOverlayProps {
   /** Wrapper around the screen's A/B video slots. */
   surfaceRef: React.RefObject<HTMLDivElement | null>
   videoBounds: PlaybackVideoBounds
+  /** Smart fill: map each shutter tap through the framing pose (ADR 024). */
+  framing?: ScreenMotionBlurFraming | null
   borderRadius?: number | string
 }
 
@@ -24,6 +36,8 @@ interface WebGlShutterPipeline {
   uBlurB: WebGLUniformLocation | null
   uTaps: WebGLUniformLocation | null
   uPicRect: WebGLUniformLocation | null
+  uDestRect: WebGLUniformLocation | null
+  uFraming: WebGLUniformLocation | null
   cleanup?: () => void
 }
 
@@ -52,22 +66,46 @@ uniform vec4 u_blurA;
 uniform vec4 u_blurB;
 uniform int u_taps;
 uniform vec4 u_picRect;
+// Smart fill (ADR 024): normalized framing destination rect inside the overlay
+// canvas and the source sub-rect shown there (w <= 0 disables framing).
+uniform vec4 u_destRect;
+uniform vec4 u_framing;
 
 void main() {
   vec4 acc = vec4(0.0);
   float wSum = 0.0;
+  float framingWeight = 0.0;
   for (int i = 0; i < 32; i++) {
     if (i >= u_taps) break;
     float t = (float(i) + 0.5) / float(u_taps);
     float w = 0.45 + 0.55 * sin(t * 3.14159265);
     vec4 crop = mix(u_blurA, u_blurB, t);
-    vec2 contentUv = clamp(crop.xy + v_uv * crop.zw, vec2(0.0), vec2(1.0));
-    vec2 picUv = (contentUv - u_picRect.xy) / max(u_picRect.zw, vec2(0.0001));
-    if (picUv.x >= 0.0 && picUv.x <= 1.0 && picUv.y >= 0.0 && picUv.y <= 1.0) {
-      vec3 rgb = texture2D(u_video, picUv).rgb;
+    if (u_framing.z > 0.0001) {
+      // Tap's zoom crop in canvas-normalized space, mapped through the
+      // framing destination rect into the normalized source sub-rect.
+      vec2 plateUv = clamp(crop.xy + v_uv * crop.zw, vec2(0.0), vec2(1.0));
+      vec2 destLocal = (plateUv - u_destRect.xy) / max(u_destRect.zw, vec2(0.0001));
+      if (destLocal.x < 0.0 || destLocal.x > 1.0 || destLocal.y < 0.0 || destLocal.y > 1.0) {
+        continue;
+      }
+      vec2 sourceUv = clamp(u_framing.xy + destLocal * u_framing.zw, vec2(0.0), vec2(1.0));
+      vec3 rgb = texture2D(u_video, sourceUv).rgb;
       acc += vec4(rgb, 1.0) * w;
+      framingWeight += w;
+      wSum += w;
+    } else {
+      vec2 contentUv = clamp(crop.xy + v_uv * crop.zw, vec2(0.0), vec2(1.0));
+      vec2 picUv = (contentUv - u_picRect.xy) / max(u_picRect.zw, vec2(0.0001));
+      if (picUv.x >= 0.0 && picUv.x <= 1.0 && picUv.y >= 0.0 && picUv.y <= 1.0) {
+        vec3 rgb = texture2D(u_video, picUv).rgb;
+        acc += vec4(rgb, 1.0) * w;
+      }
+      wSum += w;
     }
-    wSum += w;
+  }
+  if (u_framing.z > 0.0001 && framingWeight <= 0.0) {
+    gl_FragColor = vec4(0.0);
+    return;
   }
   vec4 outColor = acc / max(wSum, 0.0001);
   gl_FragColor = outColor;
@@ -186,6 +224,8 @@ function createPipeline(
     uBlurB: gl.getUniformLocation(program, "u_blurB"),
     uTaps: gl.getUniformLocation(program, "u_taps"),
     uPicRect: gl.getUniformLocation(program, "u_picRect"),
+    uDestRect: gl.getUniformLocation(program, "u_destRect"),
+    uFraming: gl.getUniformLocation(program, "u_framing"),
     cleanup: () => canvas.removeEventListener("webglcontextlost", handleContextLost),
   }
 }
@@ -216,6 +256,7 @@ function drawCanvas2dFallback(
   video: HTMLVideoElement,
   strip: ScreenMotionBlurStrip,
   bounds: PlaybackVideoBounds,
+  framing?: ScreenMotionBlurFraming | null,
 ): boolean {
   const ctx = canvas.getContext("2d")
   if (!ctx) return false
@@ -228,7 +269,6 @@ function drawCanvas2dFallback(
     canvas.height = backingH
   }
 
-  const [px, py, pw, ph] = normalizedPictureRect(video, bounds)
   const taps = Math.max(3, Math.min(12, strip.taps))
 
   ctx.save()
@@ -240,6 +280,71 @@ function drawCanvas2dFallback(
 
   let weightSum = 0
   let drewAny = false
+
+  if (framing) {
+    // Smart fill: each tap's zoom crop (canvas-normalized) is mapped through
+    // the framing destination rect into the source sub-rect.
+    const canvasWidth = Math.max(1, framing.canvasWidth)
+    const canvasHeight = Math.max(1, framing.canvasHeight)
+    const dest = {
+      x: framing.pose.dest.x / canvasWidth,
+      y: framing.pose.dest.y / canvasHeight,
+      w: Math.max(0.0001, framing.pose.dest.width / canvasWidth),
+      h: Math.max(0.0001, framing.pose.dest.height / canvasHeight),
+    }
+    const source = framing.pose.source
+    for (let i = 0; i < taps; i++) {
+      const t = (i + 0.5) / taps
+      const cx = strip.start[0] + (strip.end[0] - strip.start[0]) * t
+      const cy = strip.start[1] + (strip.end[1] - strip.start[1]) * t
+      const cw = Math.max(0.0001, strip.start[2] + (strip.end[2] - strip.start[2]) * t)
+      const ch = Math.max(0.0001, strip.start[3] + (strip.end[3] - strip.start[3]) * t)
+
+      // Output uv range whose cropped plate point falls inside the framing dest.
+      const vx0 = Math.max(0, (dest.x - cx) / cw)
+      const vx1 = Math.min(1, (dest.x + dest.w - cx) / cw)
+      const vy0 = Math.max(0, (dest.y - cy) / ch)
+      const vy1 = Math.min(1, (dest.y + dest.h - cy) / ch)
+      if (vx1 <= vx0 || vy1 <= vy0) continue
+
+      const sourceAt = (vx: number, vy: number) => {
+        const plateX = cx + vx * cw
+        const plateY = cy + vy * ch
+        return {
+          x: source.x + ((plateX - dest.x) / dest.w) * source.width,
+          y: source.y + ((plateY - dest.y) / dest.h) * source.height,
+        }
+      }
+      const start = sourceAt(vx0, vy0)
+      const end = sourceAt(vx1, vy1)
+      const sx = Math.max(0, Math.min(1, start.x)) * video.videoWidth
+      const sy = Math.max(0, Math.min(1, start.y)) * video.videoHeight
+      const ex = Math.max(0, Math.min(1, end.x)) * video.videoWidth
+      const ey = Math.max(0, Math.min(1, end.y)) * video.videoHeight
+      if (ex <= sx || ey <= sy) continue
+
+      const w = motionBlurTapWeight(i, taps)
+      weightSum += w
+      ctx.globalAlpha = !drewAny ? 1 : w / weightSum
+      drewAny = true
+
+      ctx.drawImage(
+        video,
+        sx,
+        sy,
+        ex - sx,
+        ey - sy,
+        vx0 * backingW,
+        vy0 * backingH,
+        (vx1 - vx0) * backingW,
+        (vy1 - vy0) * backingH,
+      )
+    }
+    ctx.restore()
+    return drewAny
+  }
+
+  const [px, py, pw, ph] = normalizedPictureRect(video, bounds)
   for (let i = 0; i < taps; i++) {
     const t = (i + 0.5) / taps
     const cx = strip.start[0] + (strip.end[0] - strip.start[0]) * t
@@ -289,6 +394,7 @@ export function ScreenMotionBlurOverlay({
   strip,
   surfaceRef,
   videoBounds,
+  framing = null,
   borderRadius,
 }: ScreenMotionBlurOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -365,7 +471,23 @@ export function ScreenMotionBlurOverlay({
         canvas.height = backingH
       }
 
-      const picRect = normalizedPictureRect(video, videoBounds)
+      const picRect = framing ? [0, 0, 1, 1] : normalizedPictureRect(video, videoBounds)
+      const destRect = framing
+        ? [
+            framing.pose.dest.x / Math.max(1, framing.canvasWidth),
+            framing.pose.dest.y / Math.max(1, framing.canvasHeight),
+            framing.pose.dest.width / Math.max(1, framing.canvasWidth),
+            framing.pose.dest.height / Math.max(1, framing.canvasHeight),
+          ]
+        : [0, 0, 1, 1]
+      const sourceRect = framing
+        ? [
+            framing.pose.source.x,
+            framing.pose.source.y,
+            framing.pose.source.width,
+            framing.pose.source.height,
+          ]
+        : [0, 0, 0, 0]
       try {
         gl.viewport(0, 0, backingW, backingH)
         gl.clearColor(0, 0, 0, 0)
@@ -380,6 +502,8 @@ export function ScreenMotionBlurOverlay({
         gl.uniform4f(pipe.uBlurB, strip.end[0], strip.end[1], strip.end[2], strip.end[3])
         gl.uniform1i(pipe.uTaps, Math.max(3, Math.min(MAX_SHADER_TAPS, strip.taps)))
         gl.uniform4f(pipe.uPicRect, picRect[0], picRect[1], picRect[2], picRect[3])
+        gl.uniform4f(pipe.uDestRect, destRect[0], destRect[1], destRect[2], destRect[3])
+        gl.uniform4f(pipe.uFraming, sourceRect[0], sourceRect[1], sourceRect[2], sourceRect[3])
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
 
         const glErr = typeof gl.getError === "function" ? gl.getError() : gl.NO_ERROR
@@ -401,12 +525,21 @@ export function ScreenMotionBlurOverlay({
     }
 
     try {
-      const drew = drawCanvas2dFallback(canvas, video, strip, videoBounds)
+      const drew = drawCanvas2dFallback(canvas, video, strip, videoBounds, framing)
       canvas.style.opacity = drew ? "1" : "0"
     } catch {
       canvas.style.opacity = "0"
     }
-  }, [enabled, strip, surfaceRef, videoBounds, renderBackend, disposePipeline, switchToCanvas2d])
+  }, [
+    enabled,
+    strip,
+    surfaceRef,
+    videoBounds,
+    framing,
+    renderBackend,
+    disposePipeline,
+    switchToCanvas2d,
+  ])
 
   const drawRef = useRef(draw)
   useLayoutEffect(() => {

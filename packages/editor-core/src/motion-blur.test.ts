@@ -202,6 +202,67 @@ describe("motion-blur", () => {
     })
     expect(samples60.length).toBe(samples.length)
     expect(samples60[samples60.length - 1].x).toBeCloseTo(samples[samples.length - 1].x, 4)
+
+    // Smart fill: an identity framing pose matches the legacy fit mapping exactly...
+    const identityPose = {
+      source: { x: 0, y: 0, width: 1, height: 1 },
+      dest: { x: 0, y: 0, width: 1920, height: 1080 },
+    }
+    const framedIdentity = resolveCursorMotionBlurSamples(
+      state,
+      300,
+      engine,
+      { width: 960, height: 540 },
+      { framingPose: identityPose },
+    )
+    expect(framedIdentity).toEqual(samples)
+
+    // ...and a cover crop maps samples through the framing pose (zoomed in, so
+    // the sweep spans more preview pixels and stays inside the container).
+    const coverPose = {
+      source: { x: 0.25, y: 0, width: 0.5, height: 1 },
+      dest: { x: 0, y: 0, width: 1920, height: 1080 },
+    }
+    const framedCover = resolveCursorMotionBlurSamples(
+      state,
+      300,
+      engine,
+      { width: 960, height: 540 },
+      { framingPose: coverPose },
+    )
+    expect(framedCover.length).toBeGreaterThanOrEqual(3)
+    for (const sample of framedCover) {
+      expect(sample.x).toBeGreaterThanOrEqual(0)
+      expect(sample.x).toBeLessThanOrEqual(960)
+    }
+    const fitSweep = samples[samples.length - 1].x - samples[0].x
+    const coverSweep = framedCover[framedCover.length - 1].x - framedCover[0].x
+    expect(coverSweep).toBeGreaterThan(fitSweep * 1.5)
+  })
+
+  it("keeps evaluating zoom strips through a smart fill pose and ignores superseded auto zooms", () => {
+    const zoom = makeZoomSegment()
+    const state = makeState({ enabled: true, cursor: 0, zoom: 0.5, pan: 0.5 }, [zoom])
+    const pose = {
+      source: { x: 0.25, y: 0, width: 0.5, height: 1 },
+      dest: { x: 0, y: 0, width: 1920, height: 1080 },
+    }
+    // A manual zoom still blurs while smart fill holds the frame.
+    expect(
+      resolveScreenMotionBlurStrip(state, 1250, { width: 1920, height: 1080 }, null, {
+        framingPose: pose,
+      }),
+    ).not.toBeNull()
+
+    // An auto-generated follow-cursor zoom is superseded while framing is active.
+    const autoState = makeState({ enabled: true, cursor: 0, zoom: 0.5, pan: 0.5 }, [
+      { ...zoom, mode: "follow-cursor", source: "click" },
+    ])
+    expect(
+      resolveScreenMotionBlurStrip(autoState, 1250, { width: 1920, height: 1080 }, null, {
+        framingPose: pose,
+      }),
+    ).toBeNull()
   })
 
   it("finds the nearest motion preview timestamp respecting active channels", () => {

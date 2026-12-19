@@ -21,8 +21,13 @@ effects: `canvas.motionBlur` zoom/pan shutters at full strength while a frame
 zoom transitions (so the multi-tap/`zoompan`+`mix` smear is pinned mid-move),
 plus a parked Glass Loupe whose ring, glass and magnified sample pin the
 analytic-vs-`geq` lens paths. Its goldens live in `golden/effects` (compat)
-and `golden/effects-gpu`; the two differ by design — the compat lens is an
-approximation — so each renderer gets its own set. The `items` ablation from
+and `golden/effects-gpu`; the two differ by design - the compat lens is an
+approximation - so each renderer gets its own set. `--smart-fill` emits a
+9:16 (288x512) fixture whose 16:9 recording fills the canvas edge-to-edge with
+a moving cover crop, rounded corners and a border (ADR 024); its goldens live
+in `golden/smart-fill` and are shared with the GPU renderer at the renderer
+parity budget (both renderers quantise the framing crop to the same even
+source-pixel grid). The `items` ablation from
 `export-synth-spec.ts` remains available for a broader fixture; prefer small,
 deterministic ones so goldens stay reviewable.
 
@@ -34,7 +39,7 @@ connector. Run this only after reviewing the render (the compatibility renderer
 with a single pass, so encoder rate control cannot couple frames):
 
 ```bash
-bun run --cwd tooling/benchmarks benchmark:golden:spec -- --long-tail --gpu --effects
+bun run --cwd tooling/benchmarks benchmark:golden:spec -- --long-tail --gpu --effects --smart-fill
 cd apps/desktop/src-tauri
 cargo build --features export-harness --bin export_harness
 ./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_golden.json
@@ -43,6 +48,8 @@ cargo build --features export-harness --bin export_harness
 ./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_longtail_gpu.json
 ./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_effects.json
 ./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_effects_gpu.json
+./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_smart_fill.json
+./target/debug/export_harness.exe ../../../tooling/benchmarks/out/golden/spec_smart_fill_gpu.json
 cd ../../..
 bun run --cwd tooling/benchmarks benchmark:golden \
   out/golden/render_golden.mp4 golden/items --update
@@ -52,6 +59,8 @@ bun run --cwd tooling/benchmarks benchmark:golden \
   out/golden/render_effects.mp4 golden/effects --times 300,800,1600,2300,2900 --update
 bun run --cwd tooling/benchmarks benchmark:golden \
   out/golden/render_effects_gpu.mp4 golden/effects-gpu --times 300,800,1600,2300,2900 --update
+bun run --cwd tooling/benchmarks benchmark:golden \
+  out/golden/render_smart_fill.mp4 golden/smart-fill --times 500,1500,2500 --update
 ```
 
 (`--release` works too; a debug harness keeps the fixture run inexpensive. On
@@ -85,6 +94,10 @@ bun run --cwd tooling/benchmarks benchmark:golden \
 bun run --cwd tooling/benchmarks benchmark:golden \
   out/golden/render_effects_gpu.mp4 golden/effects-gpu --times 300,800,1600,2300,2900 \
   --min-psnr 28 --min-ssim 0.9
+# Smart fill (ADR 024): shared goldens at the renderer parity budget.
+bun run --cwd tooling/benchmarks benchmark:golden \
+  out/golden/render_smart_fill_gpu.mp4 golden/smart-fill --times 500,1500,2500 \
+  --min-psnr 28 --min-ssim 0.89
 ```
 
 The command exits non-zero when a golden is missing or a frame falls below
@@ -106,6 +119,13 @@ the software single-pass path; the same thresholds work for the GPU renderer's
 > rim is deliberately approximated on the compatibility path (its
 > `loupe-glass` render note covers this). That is why `effects-gpu` is a
 > separate golden set rather than a budget on the shared one.
+>
+> Note (smart-fill fixture): the compat and GPU renders sample the same
+> even-snapped source crop; the remaining delta is resampler kernel noise plus
+> analytic border/corner anti-aliasing. Measured 35.5–37.9 dB PSNR / 0.94–0.96
+> SSIM at 500/1500/2500 ms, so the shared goldens use the renderer budget.
+> The synthetic `abl-smart-fill` row passes `parity.ts --profile renderer` at
+> 45.6 dB mean / 40.3 dB min over 300 frames.
 
 ## Why not compare against the browser preview?
 

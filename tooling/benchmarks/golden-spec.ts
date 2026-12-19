@@ -14,6 +14,9 @@
  * emits a second spec that pins the M2 pro effects: zoom/pan motion blur while
  * a frame zoom is mid-transition plus a parked Glass Loupe (`golden/effects`,
  * and `golden/effects-gpu` for the analytic lens when combined with `--gpu`).
+ * `--smart-fill` emits a third spec for ADR 024: a 16:9 recording covering a
+ * 9:16 canvas edge-to-edge with a moving cover crop, rounded corners and a
+ * border (`golden/smart-fill`); with `--gpu` it also emits the GPU variant.
  * Then render with `export_harness` and drive `golden-frames.ts` (see
  * docs/benchmarks/golden-frames.md).
  */
@@ -27,6 +30,7 @@ const args = process.argv.slice(2)
 const longTail = args.includes("--long-tail")
 const gpuCandidate = args.includes("--gpu")
 const effects = args.includes("--effects")
+const smartFill = args.includes("--smart-fill")
 const outDirArg = args.find((arg) => !arg.startsWith("--"))
 const outDir = resolve(outDirArg ?? join(scriptDir, "out", "golden"))
 mkdirSync(outDir, { recursive: true })
@@ -295,6 +299,88 @@ if (effects) {
     const gpuEffectsPath = join(outDir, "spec_effects_gpu.json")
     writeFileSync(gpuEffectsPath, JSON.stringify(gpuEffects, null, 2))
     console.log(`gpu effects:    ${gpuEffectsPath}`)
+  }
+}
+
+if (smartFill) {
+  // Smart fill (ADR 024): a 16:9 recording fills a 9:16 canvas edge-to-edge.
+  // The framing window pans and tightens its cover crop so both renderers'
+  // per-frame pose/crop paths are pinned (compat sendcmd crop vs GPU shader).
+  // Rounded corners + a frame border stay drawn over the full-bleed video.
+  // 288×512 is 9:16 and sits on the GPU compositor's 4×2 NV12 canvas grid.
+  const SMART_WIDTH = 288
+  const SMART_HEIGHT = 512
+  const coverWidth = (SMART_WIDTH / SMART_HEIGHT) * (HEIGHT / WIDTH)
+  const smartFillKeyframe = (timeMs: number, zoom: number, centerX: number) => {
+    const width = coverWidth / zoom
+    const height = 1 / zoom
+    return {
+      timeMs,
+      sourceX: Math.min(Math.max(centerX - width / 2, 0), Math.max(0, 1 - width)),
+      sourceY: (1 - height) / 2,
+      sourceWidth: width,
+      sourceHeight: height,
+      destX: 0,
+      destY: 0,
+      destWidth: SMART_WIDTH,
+      destHeight: SMART_HEIGHT,
+    }
+  }
+  const smartPlan = JSON.parse(JSON.stringify(plan)) as Record<string, unknown> & {
+    projectId: string
+    durationMs: number
+    gaps: unknown[]
+    texts: unknown[]
+    annotations: unknown[]
+    canvas: Record<string, unknown>
+    screenFraming?: unknown
+  }
+  smartPlan.projectId = "golden-smart-fill"
+  smartPlan.durationMs = SCREEN_MS
+  smartPlan.gaps = []
+  smartPlan.texts = []
+  smartPlan.annotations = []
+  smartPlan.canvas = {
+    width: SMART_WIDTH,
+    height: SMART_HEIGHT,
+    fps: FPS,
+    padding: 12,
+    borderRadius: 18,
+    shadow: false,
+    borderWidth: 6,
+    borderColor: "#ffffff",
+    borderOpacity: 1,
+    borderStyle: "solid",
+  }
+  smartPlan.screenFraming = {
+    windows: [
+      {
+        startMs: 0,
+        endMs: SCREEN_MS,
+        mode: "fill",
+        keyframes: [
+          smartFillKeyframe(0, 1, 0.5),
+          smartFillKeyframe(1_000, 1.25, 0.58),
+          smartFillKeyframe(2_000, 1.25, 0.42),
+          smartFillKeyframe(SCREEN_MS, 1, 0.5),
+        ],
+      },
+    ],
+  }
+  const smartSpec = JSON.parse(JSON.stringify(spec)) as typeof spec
+  smartSpec.plan = smartPlan as unknown as typeof spec.plan
+  smartSpec.outputPath = join(outDir, "render_smart_fill.mp4")
+  const smartPath = join(outDir, "spec_smart_fill.json")
+  writeFileSync(smartPath, JSON.stringify(smartSpec, null, 2))
+  console.log(`smart fill spec: ${smartPath}`)
+
+  if (gpuCandidate) {
+    const gpuSmartFill = JSON.parse(JSON.stringify(smartSpec)) as typeof spec
+    gpuSmartFill.settings.renderer = "gpu"
+    gpuSmartFill.outputPath = join(outDir, "render_smart_fill_gpu.mp4")
+    const gpuSmartFillPath = join(outDir, "spec_smart_fill_gpu.json")
+    writeFileSync(gpuSmartFillPath, JSON.stringify(gpuSmartFill, null, 2))
+    console.log(`gpu smart fill:  ${gpuSmartFillPath}`)
   }
 }
 

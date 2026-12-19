@@ -73,6 +73,7 @@ import {
   computeBackgroundImageLayerStyle,
   getCameraFrame,
   resolveCameraFrame,
+  resolveKeystrokeTimelineTimes,
   resolveScreenFraming,
 } from "@recordforge/editor-core"
 import {
@@ -379,6 +380,15 @@ export function TimelineView({
     if (!cursorTelemetry) return []
     return cursorTelemetry.events.filter(isCursorClickEdge).map((event) => event.tMs)
   }, [cursorTelemetry])
+  // Typing activity for smart fill's follow-camera: keystroke times live in the
+  // recording clock, so map them onto timeline time through the screen clips.
+  const typingTimesMs = useMemo(
+    () =>
+      timeline && keystrokeData
+        ? resolveKeystrokeTimelineTimes(timeline, keystrokeData.events)
+        : [],
+    [timeline, keystrokeData],
+  )
   const isLoading = useTimelineStore((state) => state.isLoading)
   const error = useTimelineStore((state) => state.error)
   const draftError = useTimelineStore((state) => state.draftError)
@@ -674,10 +684,11 @@ export function TimelineView({
         timeMs,
         sourceSize: { width: video.videoWidth, height: video.videoHeight },
         cursorEngine,
+        typingTimesMs,
       })
       return framing.mode !== "fit"
     },
-    [timeline, cursorEngine],
+    [timeline, cursorEngine, typingTimesMs],
   )
 
   const updateVideoBounds = useCallback(() => {
@@ -2562,6 +2573,11 @@ export function TimelineView({
                   canvasHeight={timeline.canvas.height}
                   videoElement={activeScreenVideo}
                   videoBounds={videoBounds}
+                  timeline={timeline}
+                  cursorEngine={cursorEngine}
+                  screenSourceSize={screenSourceSize}
+                  forceFitFraming={peekFullRecording}
+                  typingTimesMs={typingTimesMs}
                   selectedClipId={
                     view.selection?.kind === "clip" ? view.selection.primaryClipId : null
                   }
@@ -2597,6 +2613,7 @@ export function TimelineView({
                   framingRef={screenFramingRef}
                   screenSourceSize={screenSourceSize}
                   forceFitFraming={peekFullRecording}
+                  typingTimesMs={typingTimesMs}
                   videoBounds={videoBounds}
                   isZoomFraming={isZoomFraming}
                   selectedZoomSegment={selectedZoomSegment}

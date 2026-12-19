@@ -4135,10 +4135,17 @@ fn render_composition_window(
         }
         Some(windows)
     };
-    // Smart fill renders the screen on a canvas-sized framed plate, so the
-    // cursor maps through the framing pose (attached to each renderer below).
+    // Smart fill: framed frames map the cursor through the framing pose
+    // (attached to each renderer below); frames between framing windows keep
+    // the legacy fit rect. The Full cursor tile sizes to the canvas on framed
+    // passes because a fill spans the whole canvas.
     let cursor_screen_rect = if framing_track.is_some() {
         (0.0, 0.0, canvas.width as f64, canvas.height as f64)
+    } else {
+        (screen_x, screen_y, screen_w, screen_h)
+    };
+    let cursor_fit_rect = if framing_uniform_fill {
+        full_screen_rect
     } else {
         (screen_x, screen_y, screen_w, screen_h)
     };
@@ -4147,7 +4154,7 @@ fn render_composition_window(
         project_id,
         asset_paths,
         canvas,
-        cursor_screen_rect,
+        cursor_fit_rect,
         cursor_screen_windows.clone(),
         shared,
         framing_track.clone(),

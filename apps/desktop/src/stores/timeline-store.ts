@@ -41,6 +41,7 @@ import {
   formatYouTubeChapters,
   foldTrackGainIntoTimeline,
   normalizeCameraFrames,
+  resolveKeystrokeTimelineTimes,
   type AppError,
   type CommandEngine,
   type ExecuteOptions,
@@ -1593,6 +1594,10 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
       cameraAi,
       cursorTelemetry: get().cursorTelemetry,
       cursorEngine: get().cursorEngine,
+      typingTimesMs: resolveKeystrokeTimelineTimes(
+        engine.history.present,
+        get().keystrokeData?.events ?? [],
+      ),
       stripProFeatures: strip,
     })
     if (!plan.ok) {

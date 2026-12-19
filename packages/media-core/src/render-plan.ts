@@ -35,7 +35,7 @@ import {
   baseCameraLayoutPose,
   cameraFramingIsDefault,
   buildFollowCursorMotionPlan,
-  buildScreenFramingPlan,
+  resolveScreenFramingPlan,
   evaluateCameraLayoutWindow,
   getCameraFrame,
   getOverlayContentEndMs,
@@ -1729,6 +1729,12 @@ export interface BuildRenderPlanInput {
   cursorTelemetry?: CursorTelemetryFile | null
   cursorEngine?: CursorEngine | null
   /**
+   * Keystroke event times on the timeline (mapped from recording source time
+   * via `resolveKeystrokeTimelineTimes`). Holds smart fill's follow-camera
+   * tightened while the user types, matching the preview.
+   */
+  typingTimesMs?: readonly number[]
+  /**
    * Free-tier export: run the timeline through `stripProTimelineFeatures`
    * first and force `chapterMode` to `none` so the plan passes Rust's Free
    * entitlement check. Pair with `freeExportSettings`.
@@ -1806,7 +1812,12 @@ export function buildRenderPlan(
   // overlap them are superseded by the fill camera.
   const screenSourceSize = resolveScreenSourceSize(segments)
   const screenFramingPlan = screenSourceSize
-    ? buildScreenFramingPlan({ state, sourceSize: screenSourceSize, cursorEngine })
+    ? resolveScreenFramingPlan({
+        state,
+        sourceSize: screenSourceSize,
+        cursorEngine,
+        typingTimesMs: input.typingTimesMs,
+      })
     : undefined
   const screenFraming = screenFramingPlan
     ? toRenderPlanScreenFraming(screenFramingPlan, { range: effectiveRange })

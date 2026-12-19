@@ -125,6 +125,7 @@ interface RenderPlan {
   audioTracks: RenderPlanAudio[]
   overlays: RenderPlanOverlay[] // the unified video-layer list (camera + b-roll)
   cameraLayouts: RenderPlanCameraLayout[] // #5 per-frame camera/screen poses
+  screenFraming?: RenderPlanScreenFraming // smart fill (ADR 024): source→canvas pose keyframes
   layerOrder: Array<{ kind: "camera" | "video"; id: string }> // middle-band draw order
   captions: RenderPlanCaption[] // each cue may carry a px-resolved `layout` the ASS writer renders verbatim
   masks: RenderPlanMask[]
@@ -308,6 +309,72 @@ cropKeyframes?: RenderCropKeyframe[] // face-tracked framing, ≤10 Hz
   `<work>/derivatives/camera_ai/stream_NNN/{matte.mp4,face_track.json}` and
   are never recomputed by export.
 
+#### 4.1.3 Smart fill screen framing (ADR 024)
+
+```typescript
+interface RenderPlanScreenFraming {
+  windows: Array<{
+    startMs: number
+    endMs: number
+    mode: "fill" | "transition"
+    keyframes: Array<{
+      timeMs: number
+      // Source sub-rect shown, normalized to [0,1]² of the screen recording.
+      sourceX: number; sourceY: number; sourceWidth: number; sourceHeight: number
+      // Canvas-space destination rect the sub-rect is drawn into.
+      destX: number; destY: number; destWidth: number; destHeight: number
+    }>
+  }>
+}
+```
+
+- **Emitted by** `toRenderPlanScreenFraming(buildScreenFramingPlan(...), { range })`
+  in `media-core/src/render-plan.ts`; source dimensions come from the screen
+  segment's `sourceWidth/sourceHeight` (cursor telemetry dims as fallback).
+  Missing dims or an aspect that already matches leave `screenFraming` absent
+  (legacy fit path). Keyframes are clipped and shifted to output time for
+  selected-range exports.
+- **Evaluation contract.** Inside a window, every channel interpolates linearly
+  between adjacent keyframes (`evaluateScreenFramingAt` / `evaluate_screen_framing`
+  use the same rightmost-window boundary rule). Between windows the pose is the
+  legacy fit placement (whole source → fitted rect). Windows must be sorted,
+  non-overlapping, positive-duration, with strictly increasing keyframes whose
+  first/last times equal the window bounds; Rust re-validates the shape and
+  rejects malformed plans (`exports/screen_framing.rs::validate`).
+- **Composition order.** Screen framing is applied **upstream of the zoom
+  stage**: the framed picture is the screen plate, and zoom segments (manual,
+  static, follow-cursor, Glass Loupe) crop that plate as before, compounding on
+  top of the fill. While a fill/transition window covers a frame, auto-generated
+  follow-cursor zoom shots (`zoomSegments[].mode === "follow-cursor"` and
+  `source !== "manual"`) are dropped from the plan — smart fill is itself the
+  cursor-following camera; user-created zooms (`source: "manual"`), static zooms
+  and loupes remain.
+- **Preview vs export.** The preview consumes the same keyframe windows
+  (`resolveScreenFraming` / `resolvePreviewComposition`), maps cursor and click
+  effects through the framing pose before the zoom crop, composes hold-to-peek
+  as `forceFitFraming`, and hides `Video Position (Y)` while the fill holds.
+- **Compatibility renderer.** Uniform full-canvas fill passes decode at native
+  resolution and run `crop@sf` (even-aligned source rect, `sendcmd` `w/h/x/y`
+  commands before the crop when the crop moves) → `scale=canvas`, then reuse the
+  standard full-frame stages. Mixed passes (fit gaps, lane transitions, split
+  slots) pin absolute time, crop via `sendcmd`, scale to the interpolated
+  destination rect with `eval=frame` expressions (≤ 96 pose points) and overlay
+  the result on the canvas background before the zoom stage. Downgrades
+  (`effect_support`, compatibility only): `smart-fill-frame` (rounded corners /
+  border dropped on mixed passes), `smart-fill-layout` (camera-layout/side-by-side
+  slot passes fall back to fit), `smart-fill-loupe` (mixed pass with a loupe
+  falls back to fit).
+- **GPU compositor.** `FrameParams.framing` carries the normalized source
+  sub-rect; `plane_uv` applies it after the zoom crop (identity/bypass paths are
+  skipped for framed frames) and `FrameRequest.framing` carries the
+  destination-local zoom crop from canvas-space coordinates. The GPU samples the
+  same even-snapped source-pixel crop as the compat renderer, and the detail
+  plane's `source_rect` is the exact decoded picture rect after FFmpeg's
+  scale/pad rounding. Framed plans decode at source resolution (detail scale =
+  max(zoom detail scale, source px per content px)). Framing plans are
+  GPU-compatible; only existing gate limits (non-NV12 canvas, mixed source dims,
+  gaps) route them to the compatibility renderer.
+
 ## 4.2 Boundary guarantees
 
 - `outputPath` is the user-selected destination and is validated by Rust path policy.
@@ -315,6 +382,7 @@ cropKeyframes?: RenderCropKeyframe[] // face-tracked framing, ≤10 Hz
 - The plan includes explicit gaps, speed, source/output ranges, audio roles/fades, camera transforms, canvas, zoom, cursor, captions, and masks.
 - Cursor telemetry is captured from the monotonic screen timeline, aligned per segment to the measured video startup/tail window, and sampled at exact CFR output presentation timestamps during export.
 - Manual and smart zoom share an aspect-preserving crop contract; preview, FFmpeg, and cursor compositing apply that crop through the fitted screen rectangle rather than maintaining independent translations.
+- Smart fill framing poses are compiled once into `screenFraming` keyframe windows and evaluated identically by the preview, the FFmpeg compatibility renderer and the GPU compositor (ADR 024).
 - Zoom suggestions are project metadata with editable `mode`, `source`, and `preset` fields; regeneration happens before plan construction and preserves manual/locked ranges.
 - Selected-range export remaps the chosen timeline range to zero-based output time.
 

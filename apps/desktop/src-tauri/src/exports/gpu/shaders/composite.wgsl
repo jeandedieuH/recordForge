@@ -61,6 +61,9 @@ struct FrameParams {
     // x = presence 0..1, y = shadow blur px, z = shadow opacity, w = 1 when
     // the glass rim (refraction + inner highlight) is on.
     loupe_style: vec4<f32>,
+    // Smart fill (ADR 024): normalized source sub-rect (x, y, w, h) shown in
+    // the destination rect. w <= 0 disables framing (legacy fitted sampling).
+    framing: vec4<f32>,
 };
 
 @group(0) @binding(0) var src_y: texture_2d<f32>;
@@ -183,14 +186,26 @@ fn border_ramp(canvas_px: vec2<f32>) -> vec3<f32> {
 
 // Normalized uv of the decoded plane for one crop and a content-local uv. The
 // planes are `plane_size` px (the canvas, or the zoom detail plane when #3 is
-// active) with the picture already fitted at `source_rect`.
+// active) with the full source picture fitted at `source_rect`.
+//
+// Smart fill (ADR 024): `framing` selects a normalized sub-rect of that source
+// picture (the follow-cursor crop); the zoom crop runs inside the framed view,
+// so user zoom segments compound on top of the fill exactly like the preview.
 fn plane_uv(crop: vec4<f32>, content_uv: vec2<f32>) -> vec2<f32> {
     let crop_uv = clamp(
         crop.xy + content_uv * crop.zw,
         vec2<f32>(0.0, 0.0),
         vec2<f32>(1.0, 1.0),
     );
-    return (frame.source_rect.xy + crop_uv * frame.source_rect.zw) / frame.plane_size.xy;
+    var src_uv = crop_uv;
+    if (frame.framing.z > 0.0001) {
+        src_uv = clamp(
+            frame.framing.xy + crop_uv * frame.framing.zw,
+            vec2<f32>(0.0, 0.0),
+            vec2<f32>(1.0, 1.0),
+        );
+    }
+    return (frame.source_rect.xy + src_uv * frame.source_rect.zw) / frame.plane_size.xy;
 }
 
 fn read_uv(uv: vec2<f32>) -> vec2<f32> {
@@ -293,7 +308,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // the fragment sits between chroma texels by design). The detail plane and
     // the motion-blur strip never take it.
     let identity =
-        frame.detail.z < 0.5 && frame.detail.x < 1.5 &&
+        frame.detail.z < 0.5 && frame.detail.x < 1.5 && frame.framing.z < 0.0001 &&
         frame.crop.x == 0.0 && frame.crop.y == 0.0 &&
         frame.crop.z == 1.0 && frame.crop.w == 1.0 &&
         abs(frame.dest_rect.x) < 0.5 && abs(frame.dest_rect.y) < 0.5 &&

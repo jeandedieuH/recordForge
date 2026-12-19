@@ -7,7 +7,7 @@ use resvg::tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use resvg::usvg;
 
 use super::camera::{self, ZoomTransformState};
-use super::screen_framing::{ScreenFramingPose, ScreenFramingTrack};
+use super::screen_framing::{evaluate_screen_framing, ScreenFramingPose, ScreenFramingTrack};
 use super::{RenderPlanZoomSegment, RenderSegment};
 
 // Re-export the canonical cursor settings so the renderer and engine share the
@@ -805,15 +805,19 @@ impl CursorRenderer {
     /// fitted rect.
     fn screen_entry_at(&self, output_ms: f64) -> CursorScreenPose {
         if let Some(track) = &self.framing {
-            let pose = track.pose_at(output_ms);
-            let clip = ClipRect {
-                x: pose.dest.x.round().max(0.0) as u32,
-                y: pose.dest.y.round().max(0.0) as u32,
-                w: pose.dest.width.round().max(1.0) as u32,
-                h: pose.dest.height.round().max(1.0) as u32,
-                border_radius: self.video_screen.border_radius,
-            };
-            return CursorScreenPose::Framed { clip, pose };
+            // Only frames inside a framing window use the pose; frames between
+            // windows keep the legacy fitted/layout placement (the plan only
+            // covers fill windows, not the fit gaps between them).
+            if let Some(pose) = evaluate_screen_framing(&track.framing, output_ms) {
+                let clip = ClipRect {
+                    x: pose.dest.x.round().max(0.0) as u32,
+                    y: pose.dest.y.round().max(0.0) as u32,
+                    w: pose.dest.width.round().max(1.0) as u32,
+                    h: pose.dest.height.round().max(1.0) as u32,
+                    border_radius: self.video_screen.border_radius,
+                };
+                return CursorScreenPose::Framed { clip, pose };
+            }
         }
         self.video_screen_windows
             .iter()
@@ -2727,16 +2731,14 @@ mod tests {
         // 100 canvas px / (0.5 crop · 100 telemetry px) = 2 px per source px.
         assert!((scale - 2.0).abs() < 1e-6);
 
-        // Outside the framing window the track falls back to the fit pose
-        // (whole source → fit rect), still mapped through the framed path
-        // because the pass renders every frame through the framing chain.
+        // Outside the framing window the cursor falls back to the legacy fit
+        // placement (legacy frames are rendered outside the framing chain).
         let fit_screen = renderer.screen_entry_at(500.0);
         match &fit_screen {
-            CursorScreenPose::Framed { clip, pose } => {
+            CursorScreenPose::Fit { clip, .. } => {
                 assert_eq!((clip.x, clip.y, clip.w, clip.h), (0, 0, 200, 200));
-                assert_eq!(pose.source.width, 1.0);
             }
-            CursorScreenPose::Fit { .. } => panic!("expected the fit pose fallback"),
+            CursorScreenPose::Framed { .. } => panic!("expected the legacy fit fallback"),
         }
         let (fx, fy, fscale) = renderer.map_source_point(&transform, 10.0, 20.0, &fit_screen);
         assert!((fx - 20.0).abs() < 1e-6);
