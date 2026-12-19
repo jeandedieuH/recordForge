@@ -18,7 +18,6 @@ pub const PRO_FEATURE_KEYS: &[&str] = &[
     "chapters",
     "premium-titles",
     "annotations",
-    "instant-share",
     "smart-cut",
     "ai-captions",
     "teleprompter",

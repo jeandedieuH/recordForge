@@ -117,7 +117,6 @@ export function AppShell() {
   const setCaptionMode = useTimelineStore((state) => state.setCaptionMode)
   const setChapterMode = useTimelineStore((state) => state.setChapterMode)
   const setKeystrokeOverlay = useTimelineStore((state) => state.setKeystrokeOverlay)
-  const setInstantShare = useTimelineStore((state) => state.setInstantShare)
   const setYouTubePublish = useTimelineStore((state) => state.setYouTubePublish)
   const retryExportDelivery = useTimelineStore((state) => state.retryExportDelivery)
   const timelineMarkers = useTimelineStore((state) => state.engine?.history.present.markers)
@@ -534,7 +533,7 @@ export function AppShell() {
     })
   }
 
-  async function chooseOutputAndExport(stripProFeatures: boolean, sharePassword?: string) {
+  async function chooseOutputAndExport(stripProFeatures: boolean) {
     if (!timelineRecording) return
     try {
       const isGif =
@@ -575,13 +574,13 @@ export function AppShell() {
       // Phase 1: the export path flushes and freezes a durable project revision
       // before building the render plan, so it never exports unsaved edits.
       // Formats come from the persisted export settings inside export().
-      await timelineExport(outputPath, { stripProFeatures, sharePassword })
+      await timelineExport(outputPath, { stripProFeatures })
     } catch (error) {
       useTimelineStore.setState({ error: toErrorMessage(error) })
     }
   }
 
-  async function handleStartExport(options?: { sharePassword?: string }) {
+  async function handleStartExport() {
     if (!timelineRecording) return
     const isPro = useLicenseStore.getState().status.tier === "pro"
     if (!isPro) {
@@ -591,7 +590,7 @@ export function AppShell() {
         return
       }
     }
-    await chooseOutputAndExport(false, options?.sharePassword)
+    await chooseOutputAndExport(false)
   }
 
   /** Export-gate: "Convert canvas to 16:9" — reuses the same smart-layout
@@ -715,7 +714,6 @@ export function AppShell() {
                   chapterMode={chapterMode}
                   onChapterModeChange={setChapterMode}
                   onKeystrokeOverlayChange={setKeystrokeOverlay}
-                  onInstantShareChange={setInstantShare}
                   onYouTubePublishChange={setYouTubePublish}
                   onRetryDelivery={retryExportDelivery}
                   markers={timelineMarkers}

@@ -1226,7 +1226,6 @@ mod tests {
             "encoder": "software",
             "range": { "startMs": 0, "endMs": 12000 },
             "keystrokeOverlay": { "enabled": true },
-            "instantShare": { "enabled": true, "target": "hosted", "expiresInDays": 30 },
             "futureField": { "not": "invented yet" },
         });
         let saved = save_project(&project, &project_dir).unwrap();

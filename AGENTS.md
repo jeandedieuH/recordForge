@@ -57,7 +57,7 @@ RecordForge is a **local-first, low-end-friendly cross-platform desktop screen r
 
 ## V1 Non-Goals
 
-- Public web video pages (Instant Share viewer lives in the private `recordforge-cloud` repo, Phase 2)
+- Public web video pages
 - User accounts and workspaces
 - Cloud collaboration
 - Full professional editor features

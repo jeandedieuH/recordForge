@@ -29,9 +29,8 @@ Adopt **open core**:
    the rendering engines for the five gated features, the entitlement
    checks, and the license client. No relicensing of existing code.
 2. **A private repository (`recordforge-cloud`)** holds the proprietary
-   parts: the license server (Convex), the payment/activation integration
-   (Polar, acting as merchant of record), and the Instant Share backend and
-   viewer when it ships.
+   parts: the license server (Convex) and the payment/activation integration
+   (Polar, acting as merchant of record).
 3. **A CLA** (`CLA.md` + CLA Assistant on pull requests) lets the project
    accept community contributions and ship them inside dual-licensed
    official builds.
@@ -68,5 +67,5 @@ Adopt **open core**:
   Google Drive client secret; the URL is public-by-design (it is an API
   endpoint, not a secret).
 - Contributions now require CLA sign-off; `CONTRIBUTING.md` documents it.
-- `AGENTS.md` non-goals are updated: hosted share links and billing move
-  from "non-goal" to "owned by the private cloud repository".
+- `AGENTS.md` non-goals are updated: billing and hosted services stay owned
+  by the private cloud repository.

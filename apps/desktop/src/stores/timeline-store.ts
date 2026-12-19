@@ -13,7 +13,6 @@ import {
   type ExportPreset,
   type ExportRange,
   type ExportDeliveries,
-  type InstantShareSettings,
   type JobDeliveryKind,
   type LibraryRecording,
   type MediaJob,
@@ -161,9 +160,6 @@ interface TimelineStore {
   setCaptionMode: (mode: RenderCaptionMode) => void
   setChapterMode: (mode: RenderChapterMode) => void
   setKeystrokeOverlay: (patch: Partial<KeystrokeOverlaySettings>) => void
-  // Instant Share (Pro): hosted/BYO-bucket upload preferences, persisted
-  // per project. The optional link password is deliberately session-only.
-  setInstantShare: (share: InstantShareSettings) => void
   // YouTube auto-publish preferences (Pro), persisted per project.
   setYouTubePublish: (publish: YouTubeAutoPublishSettings) => void
   setExportContainer: (container: ExportContainer) => void
@@ -177,7 +173,7 @@ interface TimelineStore {
   setExportRange: (range: ExportRange | undefined) => void
   cancelExport: () => Promise<void>
   retryExport: () => Promise<void>
-  // Re-run one post-export delivery on the completed export (share/youtube)
+  // Re-run the post-export delivery on the completed export (youtube)
   // without re-rendering — the persisted job request carries the spec.
   retryExportDelivery: (kind: JobDeliveryKind) => Promise<void>
   revealExport: () => Promise<void>
@@ -210,10 +206,7 @@ interface TimelineStore {
   // Phase 1: reset the session without saving (used by unmount cleanup).
   resetSession: () => void
 
-  export: (
-    outputPath: string,
-    options?: { stripProFeatures?: boolean; sharePassword?: string },
-  ) => Promise<void>
+  export: (outputPath: string, options?: { stripProFeatures?: boolean }) => Promise<void>
   clearError: () => void
   // Phase 2: surface a validation or commit error without mutating project state.
   setError: (message: string) => void
@@ -258,30 +251,17 @@ function fallbackMetadata(recording: LibraryRecording): MediaMetadata {
 }
 
 // Delivery specs travel inside the durable export request — Rust runs them
-// after the render completes, so sharing/publishing survives a closed export
-// view and an app restart. Both destinations are MP4-only; animation exports
-// (GIF/WebP) never attach deliveries.
+// after the render completes, so publishing survives a closed export view and
+// an app restart. YouTube auto-publish is MP4-only; animation exports
+// (GIF/WebP) and ProRes movies never attach deliveries.
 function buildExportDeliveries(
   project: recordForgeProject,
   isAnimation: boolean,
   isPro: boolean,
-  sharePassword?: string,
   chapterLines?: string,
 ): ExportDeliveries | undefined {
   if (isAnimation || !isPro) return undefined
   const deliveries: ExportDeliveries = {}
-  const share = project.exportSettings.instantShare
-  if (share?.enabled) {
-    deliveries.share = {
-      target: share.target || "hosted",
-      title: project.name,
-      allowDownload: true,
-      allowEmbed: true,
-      expiresInDays: share.expiresInDays,
-      // Transient — Rust vaults it before the request is persisted.
-      password: sharePassword?.trim() ? sharePassword : undefined,
-    }
-  }
   const publish = project.exportSettings.youtubePublish
   if (publish?.enabled) {
     deliveries.youtube = {
@@ -295,7 +275,7 @@ function buildExportDeliveries(
       captionsLanguage: publish.captionsLanguage,
     }
   }
-  return deliveries.share || deliveries.youtube ? deliveries : undefined
+  return deliveries.youtube ? deliveries : undefined
 }
 
 function isDestructiveCommand(command: TimelineCommand): boolean {
@@ -696,8 +676,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
         }
 
         // Post-export delivery transitions arrive on the same job stream —
-        // toast each terminal change so an upload never ends silently, and
-        // a finished share link lands on the clipboard.
+        // toast each terminal change so an upload never ends silently.
         for (const delivery of terminalDeliveryTransitions(previousJob, job)) {
           const hadInFlight =
             previousJob?.outputs.deliveries.some(
@@ -706,14 +685,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
                 (prior.status === "running" || prior.status === "pending"),
             ) ?? false
           if (!hadInFlight) continue
-          if (delivery.status === "done" && delivery.kind === "share" && delivery.url) {
-            void navigator.clipboard?.writeText(delivery.url).catch(() => {})
-            toast({
-              title: "Share link ready",
-              description: "Link copied to the clipboard.",
-              variant: "success",
-            })
-          } else if (delivery.status === "done" && delivery.kind === "youtube") {
+          if (delivery.status === "done" && delivery.kind === "youtube") {
             toast({
               title: "Published to YouTube",
               description: delivery.url ?? undefined,
@@ -721,7 +693,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
             })
           } else if (delivery.status === "failed") {
             toast({
-              title: delivery.kind === "share" ? "Share upload failed" : "YouTube publish failed",
+              title: "YouTube publish failed",
               description: delivery.detail ?? undefined,
               variant: "error",
             })
@@ -1208,25 +1180,6 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
     get().markProjectChanged(nextProject)
   },
 
-  setInstantShare: (share) => {
-    const project = get().project
-    if (!project) return
-    const current = project.exportSettings.instantShare
-    if (
-      current.enabled === share.enabled &&
-      current.target === share.target &&
-      current.expiresInDays === share.expiresInDays
-    ) {
-      return
-    }
-    const nextProject = {
-      ...project,
-      exportSettings: { ...project.exportSettings, instantShare: share },
-      updatedAt: new Date().toISOString(),
-    }
-    get().markProjectChanged(nextProject)
-  },
-
   setYouTubePublish: (publish) => {
     const project = get().project
     if (!project) return
@@ -1533,8 +1486,8 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
       currentProject.exportSettings.container === "webp" ||
       currentProject.exportSettings.preset.startsWith("webp-")
     const isAnimation = isGif || isWebp
-    // Instant Share / YouTube publish are MP4 deliveries — a ProRes movie
-    // skips them even when the toggles are persisted on.
+    // YouTube auto-publish is an MP4 delivery — a ProRes movie skips it even
+    // when the toggle is persisted on.
     const isProRes = currentProject.exportSettings.container === "mov"
     const sanitizedChapterMode = isAnimation
       ? currentProject.exportSettings.chapterMode === "both" ||
@@ -1616,7 +1569,6 @@ export const useTimelineStore = create<TimelineStore>((set, get) => ({
           currentProject,
           isAnimation || isProRes,
           !strip && useLicenseStore.getState().status.tier === "pro",
-          options?.sharePassword,
           formatYouTubeChapters(
             engine.history.present.markers ?? [],
             plan.value.durationMs,

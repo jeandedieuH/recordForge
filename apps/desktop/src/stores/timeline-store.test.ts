@@ -38,7 +38,6 @@ function createMockProject(): recordForgeProject {
       captionMode: "burn-in",
       chapterMode: "embed",
       keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-      instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
       youtubePublish: {
         enabled: false,
         privacy: "unlisted" as const,
@@ -86,7 +85,6 @@ describe("TimelineStore Export Settings Actions", () => {
         captionMode: "burn-in",
         chapterMode: "none",
         keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,
@@ -169,7 +167,6 @@ describe("TimelineStore Export Settings Actions", () => {
         captionMode: "burn-in",
         chapterMode: "none",
         keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,
@@ -217,7 +214,6 @@ describe("TimelineStore Export Settings Actions", () => {
         captionMode: "burn-in",
         chapterMode: "none",
         keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,
@@ -264,7 +260,6 @@ describe("TimelineStore Export Settings Actions", () => {
         captionMode: "burn-in",
         chapterMode: "none",
         keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,
@@ -290,23 +285,6 @@ describe("TimelineStore Export Settings Actions", () => {
 // "the toggle does not persist" — see the ProjectExportSettings fix in
 // src-tauri/src/projects/mod.rs.
 describe("Export settings persistence contract", () => {
-  it("setInstantShare stores enabled/target/expiry in the project", () => {
-    useTimelineStore.setState({ project: createMockProject() })
-
-    useTimelineStore.getState().setInstantShare({
-      enabled: true,
-      target: "s3-profile-1",
-      expiresInDays: 90,
-    })
-
-    const updated = useTimelineStore.getState().project
-    expect(updated?.exportSettings.instantShare).toEqual({
-      enabled: true,
-      target: "s3-profile-1",
-      expiresInDays: 90,
-    })
-  })
-
   it("premium setters write into project.exportSettings for autosave", () => {
     useTimelineStore.setState({ project: createMockProject() })
 

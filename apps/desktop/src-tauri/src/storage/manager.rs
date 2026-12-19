@@ -58,8 +58,8 @@ impl StorageManager {
             .map_err(|e| InternalError::Storage(format!("unauthorized file path: {e}")).into())
     }
 
-    /// Load a configured storage profile by id (share commands need provider
-    /// config + vault keys without going through the job queue).
+    /// Load a configured storage profile by id (provider config + vault keys
+    /// without going through the job queue).
     pub fn load_profile(&self, profile_id: &str) -> Result<StorageProfile> {
         let conn = self
             .db

@@ -251,8 +251,8 @@ export function YouTubePublishCard({
               disabled={disabled}
               aria-label="Auto-publish on export"
               onCheckedChange={(enabled) => {
-                // Same Pro gate as Instant Share — enabling opens the upgrade
-                // dialog on Free; turning off is always allowed.
+                // Enabling opens the upgrade dialog on Free; turning off is
+                // always allowed.
                 if (enabled && !isPro) {
                   openUpgradeDialog(["youtube-publish"])
                   return

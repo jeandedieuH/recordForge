@@ -2086,7 +2086,6 @@ describe("render-plan", () => {
         proresProfile: "hq",
         captionMode: "burn-in",
         chapterMode: "none",
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,
@@ -2119,7 +2118,6 @@ describe("render-plan", () => {
         proresProfile: "hq",
         captionMode: "burn-in",
         chapterMode: "embed",
-        instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
         youtubePublish: {
           enabled: false,
           privacy: "unlisted" as const,

@@ -214,8 +214,7 @@ impl S3Client {
         .await
     }
 
-    /// Same as `upload_file` but with an explicit Content-Type — BYO share
-    /// uploads HTML player pages and VTT sidecars alongside the video.
+    /// Same as `upload_file` but with an explicit Content-Type.
     pub async fn upload_file_typed(
         &self,
         local_path: &Path,

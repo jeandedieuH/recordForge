@@ -293,7 +293,6 @@ describe("project contract", () => {
         holdMs: 2200,
         modifierStyle: "symbols",
       },
-      instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
       youtubePublish: {
         enabled: false,
         privacy: "unlisted",
@@ -351,7 +350,6 @@ describe("project contract", () => {
         holdMs: 2200,
         modifierStyle: "symbols",
       },
-      instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
       youtubePublish: {
         enabled: false,
         privacy: "unlisted",
@@ -386,7 +384,6 @@ describe("project contract", () => {
         holdMs: 2200,
         modifierStyle: "symbols",
       },
-      instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
       youtubePublish: {
         enabled: false,
         privacy: "unlisted",

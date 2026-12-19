@@ -292,16 +292,6 @@ impl LicenseManager {
         Ok(status)
     }
 
-    /// The stored signed token — the bearer credential for server-authorized
-    /// Pro endpoints (Instant Share). `None` when Free.
-    pub fn license_token(&self) -> Option<String> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.active.as_ref().map(|license| license.token.clone())
-    }
-
     /// Periodic server check for refunds/revocations. A network failure never
     /// removes Pro — only an explicit "revoked" answer does. Admin licenses
     /// return early: they are local-only and the server cannot revoke them.

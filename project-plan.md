@@ -681,7 +681,6 @@ Storage is optional and must never block local use.
 1. Local folder export
 2. S3-compatible object storage
 3. Google Drive
-4. Future: RecordForge-hosted publishing and share links
 
 #### Storage rules
 

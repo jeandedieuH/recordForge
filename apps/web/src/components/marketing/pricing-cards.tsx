@@ -1,4 +1,4 @@
-import { Check, Minus } from "lucide-react"
+import { Check } from "lucide-react"
 import { buttonVariants, cn } from "@recordforge/ui"
 import { CHECKOUT_URL, PRO_DEVICES, PRO_PRICE } from "../../lib/pricing"
 import { Reveal } from "./reveal"
@@ -21,7 +21,6 @@ const PRO_POINTS = [
   "Annotations — shapes, arrows, callouts",
   "Commercial use allowed",
   `Lifetime updates · ${PRO_DEVICES} — movable`,
-  "Coming free: instant web delivery",
 ]
 
 /** The two plan cards at the top of /pricing. */
@@ -86,14 +85,8 @@ export function PricingCards() {
           <ul className="mt-8 flex flex-col gap-3 text-sm">
             {PRO_POINTS.map((point) => (
               <li key={point} className="flex items-start gap-2.5 text-foreground">
-                {point.startsWith("Coming") ? (
-                  <Minus className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
-                ) : (
-                  <Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
-                )}
-                <span className={point.startsWith("Coming") ? "text-muted-foreground" : ""}>
-                  {point}
-                </span>
+                <Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
+                <span>{point}</span>
               </li>
             ))}
           </ul>

@@ -30,10 +30,6 @@ is GPL-3.0.
   for the lifetime of the product — there is no per-version upgrade fee.
 - **Users**: one license covers one person. Shared/team use requires a
   multi-seat pack when offered.
-- **Hosted quota** (when Instant Share ships): a small hosted-share quota is
-  included (planned: 10 active links, up to 10 minutes at 1080p, 30-day
-  lifetime, renewable). Sharing through your own storage is unlimited and
-  unaffected by the quota.
 
 ## 3. Activation and offline use
 

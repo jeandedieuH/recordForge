@@ -376,9 +376,8 @@ export function AboutView({
               </div>
 
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                One-time purchase, lifetime updates, 1 device — movable. Activation is a single
-                online check — Pro then works fully offline. Coming next: instant web delivery and
-                share links.
+                One-time purchase, lifetime updates, 1 device - movable. Activation is a single
+                online check - Pro then works fully offline.
               </p>
             </CardContent>
           </div>

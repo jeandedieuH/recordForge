@@ -48,8 +48,8 @@ struct YouTubePublishProgress {
     total_bytes: u64,
 }
 
-// Same construction as commands::share — licensing failures carry the
-// code + feature keys the frontend maps to the upgrade dialog.
+// Licensing failures carry the code + feature keys the frontend maps to the
+// upgrade dialog.
 fn licensing_error(code: &str, message: impl Into<String>) -> AppError {
     let mut details = serde_json::Map::new();
     details.insert(

@@ -26,9 +26,8 @@ to and including v1.6.4 stays GPL with all features unlocked, forever.
 
 ## What is closed
 
-- **`recordforge-cloud`** (private repository): the license server, the
-  payment/activation plumbing (Polar), and the upcoming Instant Share
-  hosted-delivery backend.
+- **`recordforge-cloud`** (private repository): the license server and the
+  payment/activation plumbing (Polar).
 - The **RecordForge name and logo**: see `TRADEMARKS.md`. Forks must rebrand.
 - **Pro license keys**: purchasing a key is governed by
   `PRO-LICENSE-TERMS.md`. The terms cover the *key* only — they do not add

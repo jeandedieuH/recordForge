@@ -91,38 +91,13 @@ pub struct AssetDerivativeOptions {
 }
 
 /// Post-export delivery plan persisted inside `ExportRequest`. Deliveries
-/// ride the durable job row so a share/publish outlives the export view, a
+/// ride the durable job row so a publish outlives the export view, a
 /// closed window, and an app restart — they are never UI-side fire-and-forget.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportDeliveries {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share: Option<ShareDeliveryRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YouTubeDeliveryRequest>,
-}
-
-/// Instant Share delivery spec. `password` is accepted over IPC but never
-/// persisted: `start_export` moves it into the OS credential vault and the
-/// job row keeps only the opaque `password_vault_key`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShareDeliveryRequest {
-    /// `"hosted"` or an S3 storage profile id.
-    pub target: String,
-    pub title: String,
-    #[serde(default = "default_true")]
-    pub allow_download: bool,
-    #[serde(default = "default_true")]
-    pub allow_embed: bool,
-    #[serde(default)]
-    pub expires_in_days: Option<u32>,
-    /// Transient IPC-only field — `skip_serializing` keeps it out of SQLite.
-    #[serde(default, skip_serializing)]
-    pub password: Option<String>,
-    /// Vault account holding the link password for the delivery + retries.
-    #[serde(default)]
-    pub password_vault_key: Option<String>,
 }
 
 /// YouTube auto-publish spec persisted with the export job.
@@ -222,9 +197,6 @@ pub struct JobManager {
     // Entitlements are checked at every export entry point (start, retry,
     // startup resume) so a persisted Pro export can't outlive the license.
     license: Arc<crate::licensing::LicenseManager>,
-    // Deliveries resolve BYO storage profiles + vault secrets through the
-    // manager, never through frontend-supplied credentials.
-    storage: crate::storage::StorageManager,
     // Post-export uploads hold an update-gate op so an installer can't swap
     // the binary mid-upload.
     update_gate: Arc<crate::state::UpdateGate>,
@@ -244,7 +216,6 @@ impl JobManager {
         available_encoders: Vec<String>,
         resource_gate: Arc<crate::state::CaptureWorkGate>,
         license: Arc<crate::licensing::LicenseManager>,
-        storage: crate::storage::StorageManager,
         update_gate: Arc<crate::state::UpdateGate>,
     ) -> Self {
         Self {
@@ -259,7 +230,6 @@ impl JobManager {
             start_lock: Arc::new(Mutex::new(())),
             resource_gate,
             license,
-            storage,
             update_gate,
             delivery_lock: Arc::new(Mutex::new(())),
         }
@@ -477,15 +447,6 @@ impl JobManager {
         // again in the worker at delivery time so a mid-export downgrade
         // can't smuggle Pro uploads through a stale decision.
         self.enforce_delivery_entitlements(&request.deliveries)?;
-        // The share password is a secret: move it into the OS credential
-        // vault and persist only the opaque vault key in the job row.
-        if let Some(share) = request.deliveries.share.as_mut() {
-            if let Some(password) = share.password.take().filter(|p| !p.trim().is_empty()) {
-                let key = format!("share-link-password:{}", uuid::Uuid::new_v4());
-                crate::storage::vault::set_secret(&key, &password)?;
-                share.password_vault_key = Some(key);
-            }
-        }
         let options = serde_json::to_value(&request).map_err(|error| {
             InternalError::Storage(format!("serialize export request: {error}"))
         })?;
@@ -510,25 +471,21 @@ impl JobManager {
     /// Pro-gate the configured deliveries; the AppError carries the feature
     /// keys the frontend maps to the upgrade dialog.
     fn enforce_delivery_entitlements(&self, deliveries: &ExportDeliveries) -> Result<()> {
-        if deliveries.share.is_none() && deliveries.youtube.is_none() {
+        if deliveries.youtube.is_none() {
             return Ok(());
         }
         if self.license.entitlements().pro_enabled {
             return Ok(());
         }
-        let mut features = Vec::new();
-        if deliveries.share.is_some() {
-            features.push("instant-share");
-        }
-        if deliveries.youtube.is_some() {
-            features.push("youtube-publish");
-        }
         let mut details = serde_json::Map::new();
-        details.insert("features".to_string(), serde_json::json!(features));
+        details.insert(
+            "features".to_string(),
+            serde_json::json!(["youtube-publish"]),
+        );
         Err(AppError::new(
             ErrorCategory::Licensing,
             "pro_feature_required",
-            "Post-export sharing and publishing require RecordForge Pro",
+            "Post-export publishing requires RecordForge Pro",
         )
         .with_details(details))
     }
@@ -629,7 +586,6 @@ impl JobManager {
             job_id: job.id,
             request,
             license: Arc::clone(&self.license),
-            storage: self.storage.clone(),
             update_gate: Arc::clone(&self.update_gate),
             delivery_lock: Arc::clone(&self.delivery_lock),
         };
@@ -641,10 +597,10 @@ impl JobManager {
         });
     }
 
-    /// Re-run one post-export delivery (share or youtube) on a completed
+    /// Re-run the post-export delivery (YouTube publish) on a completed
     /// export. The persisted request carries the spec — a failed upload
-    /// retries without re-rendering, and the vault key survives for the
-    /// password. A second click while the same delivery is running dedupes.
+    /// retries without re-rendering. A second click while the same delivery
+    /// is running dedupes.
     #[instrument]
     pub fn retry_delivery(&self, job_id: &str, kind: &str) -> Result<MediaJob> {
         let _start_lock = self
@@ -675,7 +631,6 @@ impl JobManager {
                 InternalError::Media(format!("stored export request is invalid: {error}"))
             })?;
         let configured = match kind {
-            "share" => request.deliveries.share.is_some(),
             "youtube" => request.deliveries.youtube.is_some(),
             _ => false,
         };
@@ -689,7 +644,7 @@ impl JobManager {
             return Err(AppError::new(
                 ErrorCategory::Licensing,
                 "pro_feature_required",
-                "Post-export sharing and publishing require RecordForge Pro",
+                "Post-export publishing requires RecordForge Pro",
             ));
         }
         drop(conn);
@@ -703,14 +658,12 @@ impl JobManager {
             app: self.app.clone(),
             db: Arc::clone(&self.db),
             license: Arc::clone(&self.license),
-            storage: self.storage.clone(),
             path_policy: self.path_policy.clone(),
             update_gate: Arc::clone(&self.update_gate),
             delivery_lock: Arc::clone(&self.delivery_lock),
             active_tokens: Arc::clone(&self.active_tokens),
             job_id: job.id.clone(),
             request,
-            kinds: vec![kind.to_string()],
         };
         let runner_id = runner.job_id.clone();
         std::thread::spawn(move || {
@@ -919,7 +872,6 @@ struct ExportWorker {
     job_id: String,
     request: ExportRequest,
     license: Arc<crate::licensing::LicenseManager>,
-    storage: crate::storage::StorageManager,
     update_gate: Arc<crate::state::UpdateGate>,
     delivery_lock: Arc<Mutex<()>>,
 }
@@ -927,7 +879,7 @@ struct ExportWorker {
 impl ExportWorker {
     /// Two phases with different resources: the render holds the worker and
     /// media gates; deliveries are plain network uploads that run after both
-    /// are released so a slow share can't starve queued jobs or recording.
+    /// are released so a slow upload can't starve queued jobs or recording.
     fn run(self, cancel: Arc<AtomicBool>) -> Result<()> {
         {
             let _lock = self
@@ -1003,7 +955,7 @@ impl ExportWorker {
             // durable at this point and uploads are pure network work.
         }
 
-        // Post-export deliveries share the job's cancel token so
+        // Post-export deliveries use the job's cancel token so
         // `cancel_media_job` still aborts an upload on a completed job.
         self.run_deliveries(&cancel);
         self.cleanup_active_token();
@@ -1015,14 +967,12 @@ impl ExportWorker {
             app: self.app.clone(),
             db: Arc::clone(&self.db),
             license: Arc::clone(&self.license),
-            storage: self.storage.clone(),
             path_policy: self.path_policy.clone(),
             update_gate: Arc::clone(&self.update_gate),
             delivery_lock: Arc::clone(&self.delivery_lock),
             active_tokens: Arc::clone(&self.active_tokens),
             job_id: self.job_id.clone(),
             request: self.request.clone(),
-            kinds: vec!["share".to_string(), "youtube".to_string()],
         };
         if let Err(error) = runner.run(cancel.clone()) {
             error!(job_id = %self.job_id, error = %error, "post-export delivery stage failed");
@@ -1081,34 +1031,26 @@ struct DeliveryProgressEvent {
 
 const DELIVERY_PROGRESS_EVENT: &str = "export-delivery-progress";
 
-/// Runs the post-export delivery stage for one job — Instant Share and/or
-/// YouTube auto-publish. Every delivery writes its own status onto the job's
-/// persisted outputs (`outputs.deliveries`) and emits a fresh job update, so
-/// the UI shows a durable result regardless of which screen is open. A
-/// delivery failure never flips the completed export.
+/// Runs the post-export delivery stage for one job — YouTube auto-publish.
+/// Every delivery writes its own status onto the job's persisted outputs
+/// (`outputs.deliveries`) and emits a fresh job update, so the UI shows a
+/// durable result regardless of which screen is open. A delivery failure
+/// never flips the completed export.
 struct ExportDeliveryRunner {
     app: tauri::AppHandle,
     db: Arc<Mutex<rusqlite::Connection>>,
     license: Arc<crate::licensing::LicenseManager>,
-    storage: crate::storage::StorageManager,
     path_policy: PathPolicy,
     update_gate: Arc<crate::state::UpdateGate>,
     delivery_lock: Arc<Mutex<()>>,
     active_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     job_id: String,
     request: ExportRequest,
-    /// Delivery kinds this run covers — both on the export path, a single
-    /// kind on `retry_delivery`.
-    kinds: Vec<String>,
 }
 
 impl ExportDeliveryRunner {
     fn run(&self, cancel: Arc<AtomicBool>) -> Result<()> {
-        let want_share =
-            self.kinds.iter().any(|k| k == "share") && self.request.deliveries.share.is_some();
-        let want_youtube =
-            self.kinds.iter().any(|k| k == "youtube") && self.request.deliveries.youtube.is_some();
-        if !want_share && !want_youtube {
+        if self.request.deliveries.youtube.is_none() {
             return Ok(());
         }
 
@@ -1124,16 +1066,7 @@ impl ExportDeliveryRunner {
             Ok(operation) => operation,
             Err(error) => {
                 let detail = format!("delivery deferred — {error}");
-                if want_share {
-                    self.set_delivery(
-                        media_db::JobDelivery::new("share", "failed").detail(detail.clone()),
-                    );
-                }
-                if want_youtube {
-                    self.set_delivery(
-                        media_db::JobDelivery::new("youtube", "failed").detail(detail),
-                    );
-                }
+                self.set_delivery(media_db::JobDelivery::new("youtube", "failed").detail(detail));
                 return Ok(());
             }
         };
@@ -1141,42 +1074,23 @@ impl ExportDeliveryRunner {
         let output = PathBuf::from(&self.request.output_path);
         if !output.is_file() {
             let detail = "exported file no longer exists — re-export first".to_string();
-            if want_share {
-                self.set_delivery(media_db::JobDelivery::new("share", "failed").detail(&detail));
-            }
-            if want_youtube {
-                self.set_delivery(media_db::JobDelivery::new("youtube", "failed").detail(&detail));
-            }
+            self.set_delivery(media_db::JobDelivery::new("youtube", "failed").detail(&detail));
             return Ok(());
         }
 
         // Re-check the entitlement at delivery time: a license change during
         // a long render must not leak Pro uploads.
         let pro = self.license.entitlements().pro_enabled;
-        if let Some(spec) = self.request.deliveries.share.clone() {
-            if want_share {
-                if pro {
-                    self.deliver_share(&spec, &cancel);
-                } else {
-                    self.set_delivery(
-                        media_db::JobDelivery::new("share", "skipped")
-                            .detail("requires RecordForge Pro"),
-                    );
-                }
-            }
-        }
         if let Some(spec) = self.request.deliveries.youtube.clone() {
-            if want_youtube {
-                if cancel.load(Ordering::Relaxed) {
-                    self.set_delivery(media_db::JobDelivery::new("youtube", "cancelled"));
-                } else if pro {
-                    self.deliver_youtube(&spec, &cancel);
-                } else {
-                    self.set_delivery(
-                        media_db::JobDelivery::new("youtube", "skipped")
-                            .detail("requires RecordForge Pro"),
-                    );
-                }
+            if cancel.load(Ordering::Relaxed) {
+                self.set_delivery(media_db::JobDelivery::new("youtube", "cancelled"));
+            } else if pro {
+                self.deliver_youtube(&spec, &cancel);
+            } else {
+                self.set_delivery(
+                    media_db::JobDelivery::new("youtube", "skipped")
+                        .detail("requires RecordForge Pro"),
+                );
             }
         }
         // The delivery phase is over — the job's token no longer needs to
@@ -1196,105 +1110,6 @@ impl ExportDeliveryRunner {
             });
         if let Some(job) = updated {
             let _ = EventPublisher::new(&self.app).media_job_update(&job);
-        }
-    }
-
-    fn deliver_share(&self, spec: &ShareDeliveryRequest, cancel: &Arc<AtomicBool>) {
-        use crate::publish::share;
-        self.set_delivery(media_db::JobDelivery::new("share", "running").detail("uploading"));
-        let output = PathBuf::from(&self.request.output_path);
-        // Sidecar captions ride along when the render produced them.
-        let captions_path = if self.request.plan.caption_mode == "sidecar" {
-            let sidecar = output.with_extension("srt");
-            sidecar.is_file().then_some(sidecar)
-        } else {
-            None
-        };
-        let password = spec
-            .password_vault_key
-            .as_ref()
-            .and_then(|key| crate::storage::vault::get_secret(key).ok().flatten());
-        let canvas = self.request.plan.canvas.clone();
-        let input = share::ShareUploadInput {
-            path: output,
-            title: spec.title.clone(),
-            duration_ms: self.request.plan.duration_ms,
-            width: canvas.as_ref().map(|c| c.width).unwrap_or(1920),
-            height: canvas.as_ref().map(|c| c.height).unwrap_or(1080),
-            fps: canvas.as_ref().map(|c| c.fps).unwrap_or(30),
-            chapters: self
-                .request
-                .plan
-                .chapters
-                .iter()
-                .map(|chapter| share::ShareChapterArg {
-                    t: chapter.start_ms,
-                    label: chapter.title.clone(),
-                })
-                .collect(),
-            allow_download: spec.allow_download,
-            allow_embed: spec.allow_embed,
-            captions_path,
-            password,
-            expires_in_days: spec.expires_in_days,
-        };
-        let (app, job_id) = (self.app.clone(), self.job_id.clone());
-        let progress = move |event: share::ShareProgress| {
-            let _ = app.emit(
-                DELIVERY_PROGRESS_EVENT,
-                DeliveryProgressEvent {
-                    job_id: job_id.clone(),
-                    kind: "share",
-                    uploaded_bytes: event.uploaded_bytes,
-                    total_bytes: event.bytes,
-                },
-            );
-        };
-        let result = if spec.target == "hosted" {
-            match self.license.license_token() {
-                Some(token) => tauri::async_runtime::block_on(share::upload_hosted(
-                    &token,
-                    &input,
-                    cancel.clone(),
-                    progress,
-                )),
-                None => Err(AppError::new(
-                    ErrorCategory::Licensing,
-                    "license_required",
-                    "a Pro license is required to share",
-                )),
-            }
-        } else {
-            tauri::async_runtime::block_on(share::upload_to_profile(
-                &self.storage,
-                &spec.target,
-                &input,
-                cancel.clone(),
-                progress,
-            ))
-        };
-        match result {
-            Ok(done) => {
-                self.set_delivery(
-                    media_db::JobDelivery::new("share", "done")
-                        .url(done.url)
-                        .detail("link ready"),
-                );
-                // The vault-held link password has served its purpose — the
-                // share itself stores only the salted hash server-side.
-                if let Some(key) = &spec.password_vault_key {
-                    let _ = crate::storage::vault::delete_secret(key);
-                }
-            }
-            Err(error) => {
-                if cancel.load(Ordering::Relaxed) {
-                    self.set_delivery(media_db::JobDelivery::new("share", "cancelled"));
-                } else {
-                    self.set_delivery(
-                        media_db::JobDelivery::new("share", "failed").detail(error.message),
-                    );
-                }
-            }
         }
     }
 

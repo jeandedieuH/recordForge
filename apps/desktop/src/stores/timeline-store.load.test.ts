@@ -204,7 +204,6 @@ function fakeProject(recordingId: string): recordForgeProject {
       captionMode: "burn-in",
       chapterMode: "embed",
       keystrokeOverlay: { ...defaultKeystrokeOverlaySettings },
-      instantShare: { enabled: false, target: "hosted", expiresInDays: 30 },
       youtubePublish: {
         enabled: false,
         privacy: "unlisted" as const,

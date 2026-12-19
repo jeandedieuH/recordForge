@@ -94,7 +94,6 @@ pub fn init(app: &tauri::App) -> Result<()> {
         available_encoders,
         recorder.resource_gate(),
         Arc::clone(&license),
-        storage_manager.clone(),
         Arc::clone(&update_gate),
     );
 

@@ -9,6 +9,5 @@ pub mod publish;
 pub mod recording;
 pub mod review;
 pub mod settings;
-pub mod share;
 pub mod storage;
 pub mod updates;

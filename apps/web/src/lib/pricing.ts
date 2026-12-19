@@ -63,7 +63,6 @@ export const PRO_FAQ: { question: string; answer: string }[] = [
   },
   {
     question: "What's next on the Pro roadmap?",
-    answer:
-      "Instant web delivery — share a link straight from the app — plus team-oriented features. Existing Pro licenses get them free when they ship.",
+    answer: "Team-oriented features. Existing Pro licenses get them free when they ship.",
   },
 ]

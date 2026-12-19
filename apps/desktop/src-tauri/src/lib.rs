@@ -269,13 +269,6 @@ pub fn run() {
             commands::license::deactivate_license,
             commands::license::refresh_license,
             commands::review::submit_review,
-            commands::share::share_export,
-            commands::share::share_to_profile,
-            commands::share::cancel_share,
-            commands::share::list_shares,
-            commands::share::share_analytics,
-            commands::share::renew_share,
-            commands::share::revoke_share,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

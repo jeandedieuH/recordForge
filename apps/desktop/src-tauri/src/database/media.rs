@@ -126,14 +126,14 @@ pub struct MediaVideoTrackOutput {
     pub thumbnail_manifest_path: Option<String>,
 }
 
-/// One post-export delivery (Instant Share link or YouTube auto-publish)
-/// tracked on the completed export job. Statuses: pending → running →
+/// One post-export delivery (YouTube auto-publish) tracked on the completed
+/// export job. Statuses: pending → running →
 /// done | failed | cancelled | skipped. A delivery failure never flips the
-/// job itself — the rendered export stays completed.
+/// job itself - the rendered export stays completed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobDelivery {
-    /// "share" | "youtube" — matches `jobDeliveryKindSchema` in contracts.
+    /// "youtube" - matches `jobDeliveryKindSchema` in contracts.
     pub kind: String,
     pub status: String,
     #[serde(default)]
@@ -494,9 +494,10 @@ pub fn upsert_job_delivery(
     get_job(conn, id)
 }
 
-/// Startup sweep: a job that completed but left a delivery mid-flight means
-/// the app died or was closed during the upload. Flag those deliveries as
-/// failed so the UI offers a retry instead of an eternally-"running" row.
+/// Startup sweep: prune delivery records for destinations this build no
+/// longer runs, and flag a completed job's interrupted delivery as failed
+/// when the app died or was closed during the upload, so the UI offers a
+/// retry instead of an eternally-"running" row.
 pub fn fail_interrupted_deliveries(conn: &Connection) -> Result<usize> {
     let mut statement = conn
         .prepare(
@@ -518,7 +519,11 @@ pub fn fail_interrupted_deliveries(conn: &Connection) -> Result<usize> {
         let Ok(mut outputs) = serde_json::from_str::<MediaJobOutputs>(&outputs_json) else {
             continue;
         };
-        let mut changed = false;
+        let before = outputs.deliveries.len();
+        outputs
+            .deliveries
+            .retain(|delivery| delivery.kind == "youtube");
+        let mut changed = outputs.deliveries.len() != before;
         for delivery in outputs.deliveries.iter_mut() {
             if !delivery.is_terminal() {
                 delivery.status = "failed".to_string();

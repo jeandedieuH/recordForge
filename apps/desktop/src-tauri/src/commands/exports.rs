@@ -17,8 +17,8 @@ pub struct ExportTimelineOptions {
     pub output_path: String,
     pub plan: RenderPlan,
     pub settings: ExportSettings,
-    /// Post-export share/publish destinations; absent when the export has
-    /// no deliveries configured.
+    /// Post-export publish destination; absent when the export has no
+    /// deliveries configured.
     #[serde(default)]
     pub deliveries: ExportDeliveries,
 }
@@ -66,9 +66,9 @@ pub fn retry_export(job_id: String, state: State<'_, AppState>) -> Result<MediaJ
     manager.retry_export(&job_id)
 }
 
-/// Re-run one post-export delivery (Instant Share or YouTube publish) on a
-/// completed export — the persisted request carries the spec, so a failed
-/// upload retries without re-rendering.
+/// Re-run the post-export delivery (YouTube publish) on a completed export -
+/// the persisted request carries the spec, so a failed upload retries
+/// without re-rendering.
 #[tauri::command]
 #[instrument]
 pub fn retry_export_delivery(

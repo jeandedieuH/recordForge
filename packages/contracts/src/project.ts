@@ -220,26 +220,11 @@ export const projectAssetSchema = z.object({
 
 export type ProjectAsset = z.infer<typeof projectAssetSchema>
 
-// Instant Share (Pro) preferences persisted per project. `target` is
-// "hosted" or an S3 storage-profile id; the optional share password is
-// session-scoped by design — secrets never enter the project file.
-export const instantShareSettingsSchema = z.object({
-  enabled: z.boolean().default(false),
-  target: z.string().min(1).default("hosted"),
-  expiresInDays: z.number().int().min(1).max(365).default(30),
-})
-export type InstantShareSettings = z.infer<typeof instantShareSettingsSchema>
-
 // Export settings persisted with the project. This is the durable superset
-// of `exportSettingsSchema` — `instantShare` and `youtubePublish` drive the
-// export UI but are not render-job settings, so they stay out of the
-// `export_timeline` settings payload and travel as `deliveries` instead.
+// of `exportSettingsSchema` — `youtubePublish` drives the export UI but is
+// not a render-job setting, so it stays out of the `export_timeline`
+// settings payload and travels as a delivery instead.
 export const projectExportSettingsSchema = exportSettingsSchema.extend({
-  instantShare: instantShareSettingsSchema.default({
-    enabled: false,
-    target: "hosted",
-    expiresInDays: 30,
-  }),
   youtubePublish: youtubeAutoPublishSchema.default({
     enabled: false,
     privacy: "unlisted",

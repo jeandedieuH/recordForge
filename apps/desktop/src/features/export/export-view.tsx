@@ -8,8 +8,7 @@ import type {
   ExportRange,
   ExportResolution,
   ExportRendererPreference,
-  InstantShareSettings,
-  JobDelivery,
+  JobDeliveryKind,
   MediaJob,
   ProjectExportSettings,
   ProresProfile,
@@ -37,13 +36,11 @@ import {
   Keyboard,
   Pause,
   Play,
-  Share2,
   Zap,
 } from "lucide-react"
 import {
   Badge,
   Button,
-  Input,
   NumberInputField,
   Select,
   SelectContent,
@@ -55,10 +52,8 @@ import {
 import { ExportProgressCard } from "./components/export-progress-card"
 import { formatDuration } from "../../lib/format"
 import { onDeliveryProgress } from "../../lib/delivery"
-import { cancelShare } from "../../lib/share"
 import { UploadDialog } from "../storage/components/upload-dialog"
 import { useLicenseStore } from "../../stores/license-store"
-import { useStorageStore } from "../storage/storage-store"
 import { ProBadge } from "../licensing/pro-badge"
 import { YouTubePublishCard } from "./youtube-publish-card"
 
@@ -72,13 +67,10 @@ interface ExportViewProps {
   chapterMode?: RenderChapterMode
   onChapterModeChange?: (mode: RenderChapterMode) => void
   onKeystrokeOverlayChange?: (patch: { enabled: boolean }) => void
-  // Instant Share (Pro): upload-on-export preferences persisted per project.
-  // The optional link password is session-only and never enters this object.
-  onInstantShareChange?: (share: InstantShareSettings) => void
   // YouTube auto-publish preferences (Pro), persisted per project.
   onYouTubePublishChange?: (settings: YouTubeAutoPublishSettings) => void
-  // Re-run one post-export delivery (share/youtube) on the completed export.
-  onRetryDelivery?: (kind: "share" | "youtube") => void | Promise<void>
+  // Re-run one post-export delivery (youtube) on the completed export.
+  onRetryDelivery?: (kind: JobDeliveryKind) => void | Promise<void>
   markers?: TimelineMarker[]
   onContainerChange?: (container: ExportContainer) => void
   onPresetChange?: (preset: ExportPreset) => void
@@ -98,9 +90,7 @@ interface ExportViewProps {
   onRetryExport?: () => void | Promise<void>
   onRevealExport?: () => void | Promise<void>
   onBack: () => void
-  // The share password is session-only — it flows to the durable export
-  // request where Rust vaults it; it is never persisted in the project file.
-  onStartExport?: (options?: { sharePassword?: string }) => void | Promise<void>
+  onStartExport?: () => void | Promise<void>
 }
 
 const MP4_PRESETS: Array<{
@@ -328,7 +318,6 @@ export function ExportView({
   chapterMode = "embed",
   onChapterModeChange,
   onKeystrokeOverlayChange,
-  onInstantShareChange,
   onYouTubePublishChange,
   onRetryDelivery,
   markers = [],
@@ -390,36 +379,6 @@ export function ExportView({
       fps: resolveOutputFrameRate(frameRate, canvas.fps),
     }
   }, [canvas, isAnimation, resolution, frameRate])
-  // Instant Share — MP4-only Pro feature (docs/specs/instant-share.md).
-  // `target` is "hosted" or the id of an S3 storage profile (BYO bucket);
-  // enabled/target/expiry persist per project. The password stays
-  // session-only — secrets never enter the durable project file.
-  const share = exportSettings?.instantShare ?? {
-    enabled: false,
-    target: "hosted",
-    expiresInDays: 30,
-  }
-  const shareEnabled = share.enabled
-  const shareTarget = share.target
-  const shareExpiryDays = share.expiresInDays
-  // Deliveries are a Rust-side job stage — this view only renders their
-  // persisted state from `job.outputs.deliveries`.
-  const shareDelivery: JobDelivery | undefined = exportJob?.outputs.deliveries?.find(
-    (delivery) => delivery.kind === "share",
-  )
-  const [sharePassword, setSharePassword] = useState("")
-  const updateShare = (patch: Partial<InstantShareSettings>) => {
-    onInstantShareChange?.({ ...share, ...patch })
-  }
-  const s3Profiles = useStorageStore((state) => state.profiles).filter((p) => p.kind === "s3")
-  const fetchProfiles = useStorageStore((state) => state.fetchProfiles)
-
-  // The BYO destination list is empty until profiles are loaded — fetch on
-  // mount rather than requiring a Storage-page visit first.
-  useEffect(() => {
-    void fetchProfiles()
-  }, [fetchProfiles])
-
   const [selectedPreset, setSelectedPreset] = useState<ExportPreset>(
     normalizePreset(exportSettings?.preset, container),
   )
@@ -579,7 +538,7 @@ export function ExportView({
     if (!onStartExport || isStarting || isRunning || !canStart) return
     setIsStarting(true)
     try {
-      await onStartExport({ sharePassword: sharePassword || undefined })
+      await onStartExport()
     } finally {
       setIsStarting(false)
     }
@@ -1251,114 +1210,6 @@ export function ExportView({
             </div>
           ) : null}
 
-          {!isAnimation && !isProRes ? (
-            <div className="overflow-hidden rounded-xl border border-border bg-surface">
-              <div className="flex w-full items-center justify-between p-4">
-                <span className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground font-label">
-                  <Share2 className="size-4 text-track-voiceover" aria-hidden />
-                  Instant Share
-                  {!isPro ? <ProBadge /> : null}
-                </span>
-                <Switch
-                  checked={shareEnabled}
-                  disabled={isRunning}
-                  onCheckedChange={(next) => {
-                    // Enabling is Pro-gated (opens the upgrade dialog like the
-                    // other Pro switches), but a persisted-on share can always
-                    // be turned off — off must never be gated.
-                    if (next && !isPro) {
-                      openUpgradeDialog(["instant-share"])
-                      return
-                    }
-                    updateShare({ enabled: next })
-                  }}
-                  aria-label="Upload this export as a share link"
-                />
-              </div>
-              <div className="flex flex-col gap-3 border-t border-border p-5 text-xs text-subtle-foreground">
-                <label className="flex flex-col gap-1.5">
-                  <span>Share destination</span>
-                  <Select
-                    value={shareTarget}
-                    onValueChange={(target) => updateShare({ target })}
-                    disabled={isRunning || !isPro}
-                  >
-                    <SelectTrigger className="h-8 w-full" aria-label="Share destination">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="hosted">RecordForge cloud (10 active links)</SelectItem>
-                      {s3Profiles.map((profile) => (
-                        <SelectItem key={profile.id} value={profile.id}>
-                          My bucket — {profile.name}
-                        </SelectItem>
-                      ))}
-                      {/* A persisted target whose S3 profile was deleted must
-                          stay visible so the user can pick a valid one — an
-                          empty select would otherwise look like "hosted". */}
-                      {shareTarget !== "hosted" &&
-                      !s3Profiles.some((profile) => profile.id === shareTarget) ? (
-                        <SelectItem value={shareTarget} disabled>
-                          Unavailable bucket profile
-                        </SelectItem>
-                      ) : null}
-                    </SelectContent>
-                  </Select>
-                </label>
-                {shareTarget === "hosted" ? (
-                  <div className="flex gap-3">
-                    <label className="flex flex-1 flex-col gap-1.5">
-                      <span>Password (optional)</span>
-                      <Input
-                        type="password"
-                        value={sharePassword}
-                        onChange={(event) => setSharePassword(event.target.value)}
-                        placeholder="Public link"
-                        maxLength={128}
-                        disabled={isRunning || !isPro}
-                        className="h-8"
-                      />
-                    </label>
-                    <label className="flex w-32 flex-col gap-1.5">
-                      <span>Expires</span>
-                      <Select
-                        value={String(shareExpiryDays)}
-                        onValueChange={(days) => updateShare({ expiresInDays: Number(days) })}
-                        disabled={isRunning || !isPro}
-                      >
-                        <SelectTrigger className="h-8 w-full" aria-label="Link expiry">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="1">1 day</SelectItem>
-                          <SelectItem value="7">7 days</SelectItem>
-                          <SelectItem value="30">30 days</SelectItem>
-                          <SelectItem value="90">90 days</SelectItem>
-                          <SelectItem value="365">1 year</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </label>
-                  </div>
-                ) : null}
-                <p>
-                  {shareTarget === "hosted"
-                    ? `Uploads the finished MP4 to a hosted viewer and copies the link — chapters${
-                        captionMode === "sidecar" ? " and captions" : ""
-                      } included. Runs after the export finishes — even if you leave this view. Passwords apply to the next export only and are never saved.`
-                    : "Uploads the MP4 plus a player page to your bucket — unlimited links, your storage, your rules. Runs after the export finishes."}
-                </p>
-                {shareDelivery ? (
-                  <ShareDeliveryStatusRow
-                    delivery={shareDelivery}
-                    progress={deliveryProgress.share}
-                    onRetry={onRetryDelivery ? () => void onRetryDelivery("share") : undefined}
-                    onCancel={() => void cancelShare()}
-                  />
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-
           {/* YouTube publishing (Pro): auto-publish runs inside the export
               job; the manual section re-uploads the finished MP4. */}
           {!isAnimation && !isProRes ? (
@@ -1423,111 +1274,4 @@ export function ExportView({
       />
     </div>
   )
-}
-
-/** Status line for the persisted Instant Share delivery on this export job —
- * the link lands on the clipboard via the store's delivery toast. */
-function ShareDeliveryStatusRow({
-  delivery,
-  progress,
-  onRetry,
-  onCancel,
-}: {
-  delivery: JobDelivery
-  progress?: number
-  onRetry?: () => void | Promise<void>
-  onCancel?: () => void | Promise<void>
-}) {
-  const [copied, setCopied] = useState(false)
-  if (delivery.status === "running") {
-    const percent =
-      progress !== undefined ? Math.round(Math.min(1, Math.max(0, progress)) * 100) : null
-    return (
-      <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface-dim p-3">
-        <div className="flex justify-between">
-          <span className="font-medium text-foreground">
-            Sharing upload in progress{percent !== null ? ` — ${percent}%` : ""}
-          </span>
-          {onCancel ? (
-            <button
-              type="button"
-              className="underline-offset-2 hover:underline"
-              onClick={() => void onCancel()}
-            >
-              Cancel
-            </button>
-          ) : null}
-        </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-surface-muted">
-          <div className="h-full bg-primary transition-all" style={{ width: `${percent ?? 5}%` }} />
-        </div>
-      </div>
-    )
-  }
-  if (delivery.status === "done") {
-    return (
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface-dim p-3">
-        <span className="truncate font-medium text-foreground">
-          Shared{delivery.url ? ` — ${delivery.url}` : ""}
-        </span>
-        {delivery.url ? (
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 shrink-0 gap-1.5"
-            onClick={() => {
-              void navigator.clipboard
-                ?.writeText(delivery.url!)
-                .then(() => {
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 2000)
-                })
-                .catch(() => undefined)
-            }}
-          >
-            {copied ? (
-              <>
-                <Check className="size-3.5 text-success" />
-                <span>Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="size-3.5" />
-                <span>Copy link</span>
-              </>
-            )}
-          </Button>
-        ) : null}
-      </div>
-    )
-  }
-  if (delivery.status === "failed") {
-    return (
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-recording/30 bg-recording/10 p-3">
-        <span className="font-medium text-recording">
-          Share upload failed{delivery.detail ? ` — ${delivery.detail}` : ""}
-        </span>
-        {onRetry ? (
-          <Button variant="outline" size="sm" onClick={() => void onRetry()}>
-            Retry
-          </Button>
-        ) : null}
-      </div>
-    )
-  }
-  if (delivery.status === "cancelled") {
-    return (
-      <div className="rounded-lg border border-border bg-surface-dim p-3 text-subtle-foreground">
-        Share upload was cancelled.
-      </div>
-    )
-  }
-  if (delivery.status === "skipped") {
-    return (
-      <div className="rounded-lg border border-border bg-surface-dim p-3 text-subtle-foreground">
-        Share skipped{delivery.detail ? ` — ${delivery.detail}` : ""}.
-      </div>
-    )
-  }
-  return null
 }

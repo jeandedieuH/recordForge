@@ -177,9 +177,9 @@ export const mediaVideoTrackOutputSchema = z.object({
 
 export type MediaVideoTrackOutput = z.infer<typeof mediaVideoTrackOutputSchema>
 
-// Post-export delivery destinations (Instant Share / YouTube auto-publish).
+// Post-export delivery destination (YouTube auto-publish).
 // A delivery failure never fails the export job — the rendered file stays.
-export const jobDeliveryKindSchema = z.enum(["share", "youtube"])
+export const jobDeliveryKindSchema = z.enum(["youtube"])
 export type JobDeliveryKind = z.infer<typeof jobDeliveryKindSchema>
 
 export const jobDeliveryStatusSchema = z.enum([
@@ -195,7 +195,7 @@ export type JobDeliveryStatus = z.infer<typeof jobDeliveryStatusSchema>
 export const jobDeliverySchema = z.object({
   kind: jobDeliveryKindSchema,
   status: jobDeliveryStatusSchema,
-  // The public URL once delivered (share link / YouTube watch URL).
+  // The public URL once delivered (YouTube watch URL).
   url: z.string().nullish(),
   // Progress blurb while running ("part 4 of 9"); the failure reason when
   // failed/skipped so the UI can render it verbatim.

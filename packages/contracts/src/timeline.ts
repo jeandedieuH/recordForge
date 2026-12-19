@@ -1960,19 +1960,6 @@ export const renderPlanSchema = z
 
 export type RenderPlan = z.infer<typeof renderPlanSchema>
 
-// Post-export Instant Share delivery. `target` is "hosted" or an S3 storage
-// profile id; `password` is transient — Rust moves it into the OS credential
-// vault before the request is persisted, so it never lands in SQLite.
-export const shareDeliverySpecSchema = z.object({
-  target: z.string().min(1),
-  title: z.string().min(1).max(200),
-  allowDownload: z.boolean().default(true),
-  allowEmbed: z.boolean().default(true),
-  expiresInDays: z.number().int().min(1).max(365).optional(),
-  password: z.string().max(128).optional(),
-})
-export type ShareDeliverySpec = z.infer<typeof shareDeliverySpecSchema>
-
 // Post-export YouTube auto-publish (Pro). Title/description ship with the
 // job; the worker resolves the captions sidecar from the finished output.
 export const youtubeDeliverySpecSchema = z.object({
@@ -1985,10 +1972,9 @@ export const youtubeDeliverySpecSchema = z.object({
 })
 export type YouTubeDeliverySpec = z.infer<typeof youtubeDeliverySpecSchema>
 
-// Deliveries travel with the durable export request so a share/publish
+// Deliveries travel with the durable export request so a publish
 // survives app restarts and re-runs on job retry.
 export const exportDeliveriesSchema = z.object({
-  share: shareDeliverySpecSchema.optional(),
   youtube: youtubeDeliverySpecSchema.optional(),
 })
 export type ExportDeliveries = z.infer<typeof exportDeliveriesSchema>

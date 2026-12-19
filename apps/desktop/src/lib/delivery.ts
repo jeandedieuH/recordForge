@@ -10,9 +10,8 @@ import {
 import { invokeValidated } from "./ipc"
 
 /**
- * Re-run one post-export delivery on a completed export — the durable job
- * request carries the spec, so a failed share/publish retries without
- * re-rendering.
+ * Re-run the post-export delivery on a completed export - the durable job
+ * request carries the spec, so a failed publish retries without re-rendering.
  */
 export async function retryExportDelivery(jobId: string, kind: JobDeliveryKind): Promise<MediaJob> {
   return invokeValidated("retry_export_delivery", { jobId, kind }, mediaJobSchema)

@@ -95,7 +95,7 @@ export async function detectSilences(
 
 /**
  * The newest completed export job that has an output file on record. This is
- * the upload/share source for post-export delivery: the rendered file
+ * the upload source for post-export delivery: the rendered file
  * carries the cursor, zoom, overlay, and timeline edits the raw capture
  * lacks. `list_jobs` arrives newest-first; sorting on completedAt keeps the
  * pick stable if the order ever changes.

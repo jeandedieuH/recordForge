@@ -1,7 +1,7 @@
 {
   "name": "recordforge",
   "private": true,
-  "version": "2.5.8",
+  "version": "2.5.9",
   "description": "Local-first screen recorder and lightweight editor",
   "license": "GPL-3.0-or-later",
   "author": "Prestige Tech & RecordForge Contributors",
@@ -42,9 +42,9 @@
     "typescript": "~7.1.2",
     "@types/node": "^26.6.12"
   },
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "engines": {
-    "bun": ">=1.4.5",
+    "bun": ">=1.5.0",
     "node": ">=22.15.0"
   }
 }
