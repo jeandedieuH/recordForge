@@ -2302,7 +2302,7 @@ export function TimelineView({
     >
       {/* Top Section: Monitor Canvas Preview */}
       <div className="flex min-h-0 flex-1 border-b border-border">
-        <div className="flex min-w-0 flex-1 flex-col bg-background p-4">
+        <div className="flex min-w-0 flex-1 flex-col gap-2 bg-background px-4 pb-3 pt-2.5">
           {error ? (
             <div
               className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
@@ -2359,13 +2359,13 @@ export function TimelineView({
             </div>
           ) : null}
 
+          {/* Direct On-Canvas Framing & Aspect Ratio Bar */}
+          <CanvasToolbarOverlay onPeekActiveChange={setPeekFullRecording} />
+
           <div
             ref={monitorRef}
             className="@container-size relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-border bg-black p-2 shadow-e2"
           >
-            {/* Direct On-Canvas Framing & Aspect Ratio Toolbar */}
-            <CanvasToolbarOverlay onPeekActiveChange={setPeekFullRecording} />
-
             {/* Hold-to-peek badge: visible only while the full recording is shown. */}
             {peekFullRecording && screenFramingWould ? (
               <div

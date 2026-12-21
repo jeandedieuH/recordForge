@@ -18,7 +18,7 @@ import {
   Square,
   Timer,
 } from "lucide-react"
-import { Badge, Button } from "@recordforge/ui"
+import { Badge, Button, cn } from "@recordforge/ui"
 
 export interface ExportProgressCardProps {
   job: MediaJob
@@ -33,6 +33,7 @@ export interface ExportProgressCardProps {
   onReveal?: () => void
   onUploadCloud?: () => void
   onDismiss?: () => void
+  className?: string
 }
 
 type PipelineStageId = "prepare" | "render" | "finalize" | "ready"
@@ -114,6 +115,7 @@ export function ExportProgressCard({
   onReveal,
   onUploadCloud,
   onDismiss,
+  className,
 }: ExportProgressCardProps) {
   const isRunning = job.status === "running" || job.status === "pending"
   const isCompleted = job.status === "completed"
@@ -193,7 +195,10 @@ export function ExportProgressCard({
 
   return (
     <div
-      className="mb-8 overflow-hidden rounded-xl border border-border bg-surface shadow-e2 transition-all"
+      className={cn(
+        "overflow-hidden rounded-xl border border-border bg-surface shadow-e2 transition-all",
+        className,
+      )}
       role="status"
       aria-live="polite"
     >

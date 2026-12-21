@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type {
   ExportCodec,
   ExportContainer,
@@ -10,6 +10,7 @@ import type {
   ExportRendererPreference,
   JobDeliveryKind,
   MediaJob,
+  ProFeatureKey,
   ProjectExportSettings,
   ProresProfile,
   RenderCaptionMode,
@@ -24,38 +25,30 @@ import {
   resolveOutputFrameRate,
 } from "@recordforge/contracts"
 import { canvasResolutionTier, formatYouTubeChapters } from "@recordforge/editor-core"
-import type { ProFeatureKey } from "@recordforge/contracts"
+import { Badge, Button, cn } from "@recordforge/ui"
 import {
+  AlertCircle,
   ArrowLeft,
   Bookmark,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  Film,
-  Keyboard,
-  Pause,
-  Play,
+  CheckCircle2,
+  SlidersHorizontal,
+  SquarePlay,
+  Subtitles,
   Zap,
 } from "lucide-react"
-import {
-  Badge,
-  Button,
-  NumberInputField,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  Switch,
-} from "@recordforge/ui"
-import { ExportProgressCard } from "./components/export-progress-card"
-import { formatDuration } from "../../lib/format"
 import { onDeliveryProgress } from "../../lib/delivery"
-import { UploadDialog } from "../storage/components/upload-dialog"
+import { formatDuration } from "../../lib/format"
 import { useLicenseStore } from "../../stores/license-store"
-import { ProBadge } from "../licensing/pro-badge"
+import { UploadDialog } from "../storage/components/upload-dialog"
+import { ExportChaptersPanel } from "./components/export-chapters-panel"
+import { ExportOverlaysPanel } from "./components/export-overlays-panel"
+import { ExportPresetsPanel, type ExportPresetOption } from "./components/export-presets-panel"
+import { ExportProgressCard } from "./components/export-progress-card"
+import { ExportSummaryRail, type ExportTabId } from "./components/export-summary-rail"
+import { ExportVideoAudioPanel } from "./components/export-video-audio-panel"
 import { YouTubePublishCard } from "./youtube-publish-card"
+
+export type { ExportTabId }
 
 interface ExportViewProps {
   projectName?: string
@@ -93,12 +86,7 @@ interface ExportViewProps {
   onStartExport?: () => void | Promise<void>
 }
 
-const MP4_PRESETS: Array<{
-  id: ExportPreset
-  label: string
-  description: string
-  details: string
-}> = [
+const MP4_PRESETS: ExportPresetOption[] = [
   {
     id: "fast-share",
     label: "Fast share",
@@ -155,12 +143,7 @@ const MP4_PRESETS: Array<{
   },
 ]
 
-const GIF_PRESETS: Array<{
-  id: ExportPreset
-  label: string
-  description: string
-  details: string
-}> = [
+const GIF_PRESETS: ExportPresetOption[] = [
   {
     id: "gif-balanced",
     label: "Balanced GIF",
@@ -187,12 +170,7 @@ const GIF_PRESETS: Array<{
   },
 ]
 
-const WEBP_PRESETS: Array<{
-  id: ExportPreset
-  label: string
-  description: string
-  details: string
-}> = [
+const WEBP_PRESETS: ExportPresetOption[] = [
   {
     id: "webp-balanced",
     label: "Balanced WebP",
@@ -351,6 +329,7 @@ export function ExportView({
   const isWebp = container === "webp"
   const isProRes = container === "mov"
   const isAnimation = isGif || isWebp
+  const canPublishYouTube = !isAnimation && !isProRes
   const presets = isWebp ? WEBP_PRESETS : isGif ? GIF_PRESETS : MP4_PRESETS
   const isPro = useLicenseStore((state) => state.status.tier === "pro")
   const openUpgradeDialog = useLicenseStore((state) => state.openUpgradeDialog)
@@ -379,17 +358,38 @@ export function ExportView({
       fps: resolveOutputFrameRate(frameRate, canvas.fps),
     }
   }, [canvas, isAnimation, resolution, frameRate])
+
   const [selectedPreset, setSelectedPreset] = useState<ExportPreset>(
     normalizePreset(exportSettings?.preset, container),
   )
   const [isStarting, setIsStarting] = useState(false)
-  const [videoAccordionOpen, setVideoAccordionOpen] = useState(true)
-  const [chaptersAccordionOpen, setChaptersAccordionOpen] = useState(true)
-  const [audioAccordionOpen, setAudioAccordionOpen] = useState(false)
   const [copiedTimestamps, setCopiedTimestamps] = useState(false)
   const [rangeStart, setRangeStart] = useState(exportSettings?.range?.startMs ?? 0)
   const [rangeEnd, setRangeEnd] = useState(exportSettings?.range?.endMs ?? durationMs)
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
+
+  const isRunning = exportJob?.status === "running" || exportJob?.status === "pending"
+  const [activeTab, setActiveTab] = useState<ExportTabId>(() => (isRunning ? "status" : "presets"))
+
+  // Auto-switch to Export Status once per newly started job so users can still
+  // inspect other tabs freely while the export runs.
+  const lastAutoSwitchedJobRef = useRef<string | null>(
+    isRunning && exportJob?.id ? exportJob.id : null,
+  )
+  useEffect(() => {
+    if (exportJob?.id && isRunning && lastAutoSwitchedJobRef.current !== exportJob.id) {
+      lastAutoSwitchedJobRef.current = exportJob.id
+      setActiveTab("status")
+    }
+  }, [exportJob?.id, isRunning])
+
+  // Keep the active tab valid when container changes or job clears.
+  const effectiveTab: ExportTabId =
+    activeTab === "publish" && !canPublishYouTube
+      ? "presets"
+      : activeTab === "status" && !exportJob
+        ? "presets"
+        : activeTab
 
   const youtubeChapterText = useMemo(() => {
     return formatYouTubeChapters(markers, durationMs, projectName || "Intro")
@@ -435,7 +435,6 @@ export function ExportView({
     () => resolveExportRange(rangeStart, rangeEnd, durationMs),
     [durationMs, rangeEnd, rangeStart],
   )
-  const isRunning = exportJob?.status === "running" || exportJob?.status === "pending"
   const animationDurationBlocked = exceedsAnimationDurationLimit(
     container,
     selectedPreset,
@@ -445,6 +444,9 @@ export function ExportView({
   const canStart =
     isPresetSupported(selectedPreset, canvas, selectedRange) && !animationDurationBlocked
   const exportPercent = Math.min(100, Math.max(0, Math.round((exportJob?.progress ?? 0) * 100)))
+
+  const presetLabel =
+    presets.find((preset) => preset.id === selectedPreset)?.label ?? selectedPreset
 
   // Byte-level progress for running deliveries — `export-delivery-progress`
   // is emitted by the export worker's delivery stage; only the visible job's
@@ -544,63 +546,58 @@ export function ExportView({
     }
   }
 
+  const tabButtonClass = (tabId: ExportTabId) =>
+    cn(
+      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
+      effectiveTab === tabId
+        ? "bg-primary/10 text-primary"
+        : "text-subtle-foreground hover:bg-overlay hover:text-foreground",
+    )
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground select-none">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-6 text-xs text-subtle-foreground">
-        <button
-          type="button"
-          onClick={onBack}
-          className="flex items-center gap-2 font-medium transition-colors hover:text-foreground"
-        >
-          <ArrowLeft className="size-4" aria-hidden />
-          <span>Editor</span>
-          <span aria-hidden>&gt;</span>
-          <span className="text-foreground">Export</span>
-        </button>
+      {/* Compact studio header */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border px-5">
+        <div className="flex min-w-0 items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={onBack}
+            className="flex shrink-0 items-center gap-1.5 font-medium text-subtle-foreground transition-colors hover:text-foreground cursor-pointer"
+          >
+            <ArrowLeft className="size-4" aria-hidden />
+            <span>Editor</span>
+          </button>
+          <span className="text-border-strong" aria-hidden>
+            /
+          </span>
+          <h1 className="truncate font-display text-sm font-semibold text-foreground">
+            Export {projectName}
+          </h1>
+        </div>
 
-        <div className="flex items-center gap-3">
-          <Badge variant="outline" className="font-mono text-[11px] leading-none">
+        <div className="flex shrink-0 items-center gap-2">
+          <Badge variant="outline" className="font-mono text-[11px] leading-none tabular-nums">
             {formatDuration(durationMs)}
           </Badge>
           {outputFormat ? (
-            <Badge variant="outline" className="font-mono text-[11px] leading-none">
+            <Badge variant="outline" className="font-mono text-[11px] leading-none tabular-nums">
               {outputFormat.width}×{outputFormat.height} @ {outputFormat.fps}fps
             </Badge>
           ) : null}
         </div>
-      </div>
+      </header>
 
-      <div className="flex-1 overflow-y-auto p-8">
-        <div className="mx-auto max-w-5xl">
-          <div className="mb-6 flex flex-col gap-1">
-            <h1 className="text-2xl font-bold tracking-tight text-foreground font-display">
-              Export {projectName}
-            </h1>
-            <p className="text-sm text-subtle-foreground">
-              Configure video encoding, animations, audio tracks, and chapter metadata.
-            </p>
-          </div>
-
-          {renderNotes.length > 0 ? (
-            <div
-              className="mb-6 flex flex-col gap-1 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-subtle-foreground"
-              role="status"
-            >
-              <span className="font-semibold text-foreground">Rendered with simplifications</span>
-              <ul className="flex list-disc flex-col gap-0.5 pl-4">
-                {renderNotes.map((note) => (
-                  <li key={`${note.effect}-${note.reason}`}>{note.reason}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-
+      {/* Two-column zero-scroll workspace */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left pane: pinned tabs + active feature panel */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {error ? (
             <div
-              className="mb-6 flex items-center justify-between gap-3 rounded-lg border border-recording/30 bg-recording/10 px-3 py-2 text-xs text-recording"
+              className="flex shrink-0 items-center justify-between gap-3 border-b border-recording/30 bg-recording/10 px-5 py-2 text-xs text-recording"
               role="alert"
             >
-              <span>{error}</span>
+              <span className="truncate">{error}</span>
               {onDismissError ? (
                 <Button variant="ghost" size="sm" onClick={onDismissError}>
                   Dismiss
@@ -609,658 +606,259 @@ export function ExportView({
             </div>
           ) : null}
 
-          {exportJob ? (
-            <ExportProgressCard
-              job={exportJob}
-              projectName={projectName}
-              canvas={canvas}
-              durationMs={durationMs}
-              exportSettings={exportSettings}
-              hardwareEncoderName={hardwareEncoderName}
-              selectedPreset={selectedPreset}
-              onCancel={onCancelExport ? () => void onCancelExport() : undefined}
-              onRetry={onRetryExport ? () => void onRetryExport() : undefined}
-              onReveal={onRevealExport ? () => void onRevealExport() : undefined}
-              onUploadCloud={() => setUploadDialogOpen(true)}
-            />
-          ) : null}
-
-          <div className="mb-6 flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-subtle-foreground font-label">
-              <Film className="size-4 text-track-screen" aria-hidden />
-              <span>Export format</span>
-            </div>
-            <div className="flex w-full max-w-md rounded-lg border border-border bg-surface p-1">
-              <button
-                type="button"
-                disabled={isRunning}
-                onClick={() => handleFormatChange("mp4")}
-                className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                  !isAnimation && !isProRes
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-subtle-foreground hover:text-foreground"
-                }`}
-              >
-                MP4 Video
-              </button>
-              <button
-                type="button"
-                disabled={isRunning}
-                onClick={() => handleFormatChange("gif")}
-                className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                  isGif
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-subtle-foreground hover:text-foreground"
-                }`}
-              >
-                Animated GIF
-              </button>
-              <button
-                type="button"
-                disabled={isRunning}
-                onClick={() => handleFormatChange("webp")}
-                className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                  isWebp
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-subtle-foreground hover:text-foreground"
-                }`}
-              >
-                Animated WebP
-              </button>
-              <button
-                type="button"
-                disabled={isRunning}
-                onClick={() => handleFormatChange("mov")}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                  isProRes
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-subtle-foreground hover:text-foreground"
-                }`}
-              >
-                ProRes
-                {!isPro ? <ProBadge /> : null}
-              </button>
-            </div>
-          </div>
-
-          <div className="mb-8 flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-subtle-foreground font-label">
-              <Zap className="size-4 text-track-screen" aria-hidden />
-              <span>Render preset</span>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {presets.map((preset) => {
-                const proGated = !isPro && preset.id in PRO_PRESETS
-                const supported =
-                  preset.id === "selected-range" ||
-                  proGated ||
-                  (isPresetSupported(preset.id, canvas, selectedRange) &&
-                    !(isAnimation && durationMs > ANIMATION_MAX_DURATION_MS))
-                const selected = selectedPreset === preset.id
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    disabled={!supported || isRunning}
-                    aria-pressed={selected}
-                    onClick={() => selectPreset(preset.id)}
-                    className={`flex flex-col gap-3 rounded-xl border p-4 text-left transition-colors ${
-                      selected
-                        ? "border-primary bg-primary/20"
-                        : "border-border bg-surface hover:border-border-strong"
-                    } ${!supported ? "cursor-not-allowed opacity-45" : ""}`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-semibold text-foreground">{preset.label}</span>
-                      {proGated ? <ProBadge /> : null}
-                      {!proGated &&
-                      (preset.id === "balanced" ||
-                        preset.id === "gif-balanced" ||
-                        preset.id === "webp-balanced") ? (
-                        <Badge variant="accent">Recommended</Badge>
-                      ) : null}
-                    </div>
-                    <span className="text-xs text-subtle-foreground">{preset.description}</span>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      {preset.details}
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-            {!canStart ? (
-              <p className="text-xs text-warning">
-                {animationDurationBlocked
-                  ? `Animated ${isWebp ? "WebP" : "GIF"} exports are limited to 60 seconds. Choose Selected range and pick a clip of 60 seconds or less.`
-                  : "Choose a compatible canvas or a positive range before starting this preset."}
-              </p>
-            ) : null}
-          </div>
-
-          {selectedPreset === "selected-range" ? (
-            <div className="mb-4 rounded-xl border border-border bg-surface p-5">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <NumberInputField
-                  label="Range start"
-                  unit="s"
-                  min={0}
-                  max={durationMs / 1000}
-                  step={0.1}
-                  precision={3}
-                  value={rangeStart / 1000}
-                  disabled={isRunning}
-                  error={selectedRange === undefined}
-                  onChange={(val) => updateRange(val * 1000, rangeEnd)}
-                />
-                <NumberInputField
-                  label="Range end"
-                  unit="s"
-                  min={0}
-                  max={durationMs / 1000}
-                  step={0.1}
-                  precision={3}
-                  value={rangeEnd / 1000}
-                  disabled={isRunning}
-                  error={selectedRange === undefined}
-                  onChange={(val) => updateRange(rangeStart, val * 1000)}
-                />
-              </div>
-              {selectedRange ? (
-                <p className="mt-3 text-[11px] text-subtle-foreground">
-                  Exports {formatDuration(selectedRange.endMs - selectedRange.startMs)} ·{" "}
-                  {formatDuration(selectedRange.startMs)}–{formatDuration(selectedRange.endMs)} of{" "}
-                  {formatDuration(durationMs)} total
-                </p>
-              ) : (
-                <p className="mt-3 text-[11px] text-warning">
-                  Range end must be later than range start.
-                </p>
-              )}
-            </div>
-          ) : null}
-
-          <div className="mb-4 overflow-hidden rounded-xl border border-border bg-surface">
+          <nav
+            role="tablist"
+            aria-label="Export settings sections"
+            className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-surface/50 px-5"
+          >
             <button
               type="button"
-              onClick={() => setVideoAccordionOpen((previous) => !previous)}
-              className="flex w-full items-center justify-between p-4 text-xs font-bold uppercase tracking-wider text-muted-foreground hover:bg-overlay"
+              role="tab"
+              aria-selected={effectiveTab === "presets"}
+              onClick={() => setActiveTab("presets")}
+              className={tabButtonClass("presets")}
             >
-              <span className="flex items-center gap-2 font-label">
-                <Film className="size-4 text-track-screen" aria-hidden />
-                {isWebp
-                  ? "WebP settings"
-                  : isGif
-                    ? "GIF settings"
-                    : isProRes
-                      ? "ProRes settings"
-                      : "Video and captions"}
-              </span>
-              {videoAccordionOpen ? (
-                <ChevronUp className="size-4" />
-              ) : (
-                <ChevronDown className="size-4" />
-              )}
+              <Zap className="size-3.5 shrink-0" aria-hidden />
+              <span>Format &amp; Presets</span>
             </button>
-            {videoAccordionOpen ? (
-              <div className="flex flex-col gap-5 border-t border-border p-5">
-                {isWebp ? (
-                  <div className="flex flex-col gap-2 rounded-lg border border-primary/20 bg-primary/5 p-3.5 text-xs text-subtle-foreground">
-                    <p>
-                      Animated WebP renders with true 24-bit full color, smooth frame rates, and
-                      efficient compression. Cursor movements, highlights, and canvas overlays are
-                      burned in directly.
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      💡 <strong>50–80% smaller than GIF:</strong> WebP delivers crisp
-                      high-resolution playback with significantly lower file sizes. Ideal for modern
-                      documentation, GitHub PRs, Notion, and chat apps.
-                    </p>
-                  </div>
-                ) : isGif ? (
-                  <div className="flex flex-col gap-2 rounded-lg border border-primary/20 bg-primary/5 p-3.5 text-xs text-subtle-foreground">
-                    <p>
-                      GIF exports render video with an optimized 256-color palette, smooth
-                      dithering, and infinite looping. Cursor movements, highlights, and canvas
-                      overlays are burned in directly.
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      💡 <strong>Tip for smaller files:</strong> Unlike MP4s with temporal
-                      compression, GIFs store every frame as an uncompressed bitmap. Use{" "}
-                      <strong>Balanced GIF</strong> (540p) or <strong>Fast GIF</strong> (360p), or
-                      select a 3–8s <strong>Selected range</strong> for compact uploads.
-                    </p>
-                  </div>
-                ) : null}
 
-                {!isAnimation ? (
-                  <>
-                    <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                      Resolution
-                      <Select
-                        value={resolution}
-                        onValueChange={(value) => selectResolution(value as ExportResolution)}
-                        disabled={isRunning}
-                      >
-                        <SelectTrigger
-                          aria-label="Export resolution"
-                          className="border-border bg-background text-xs text-foreground"
-                        >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {resolutionOptions.map((tier) => {
-                            const dims = canvas
-                              ? resolveOutputDimensions(canvas.width, canvas.height, tier)
-                              : null
-                            const gated = !isPro && PRO_RESOLUTIONS.includes(tier)
-                            return (
-                              <SelectItem key={tier} value={tier}>
-                                {tier === "canvas" ? "Project canvas" : tier}
-                                {dims ? ` · ${dims.width}×${dims.height}` : ""}
-                                {gated ? " (Pro)" : ""}
-                              </SelectItem>
-                            )
-                          })}
-                        </SelectContent>
-                      </Select>
-                      <span className="text-[11px] text-subtle-foreground">
-                        Larger tiers are never upscaled from the project canvas.
-                      </span>
-                    </label>
-                    <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                      Frame rate
-                      <Select
-                        value={frameRate}
-                        onValueChange={(value) => onFrameRateChange?.(value as ExportFrameRate)}
-                        disabled={isRunning}
-                      >
-                        <SelectTrigger
-                          aria-label="Export frame rate"
-                          className="border-border bg-background text-xs text-foreground"
-                        >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="project">
-                            {canvas ? `Project (${canvas.fps} fps)` : "Project"}
-                          </SelectItem>
-                          <SelectItem value="24">24 fps</SelectItem>
-                          <SelectItem value="30">30 fps</SelectItem>
-                          <SelectItem value="60">60 fps</SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <span className="text-[11px] text-subtle-foreground">
-                        Every frame is composed at this rate — motion, zoom and cursor are never
-                        frame-duplicated.
-                      </span>
-                    </label>
-                    {isProRes ? (
-                      <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                        ProRes profile
-                        <Select
-                          value={exportSettings?.proresProfile ?? "hq"}
-                          onValueChange={(value) => onProresProfileChange?.(value as ProresProfile)}
-                          disabled={isRunning}
-                        >
-                          <SelectTrigger
-                            aria-label="ProRes profile"
-                            className="border-border bg-background text-xs text-foreground"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="hq">422 HQ — mastering (default)</SelectItem>
-                            <SelectItem value="standard">422 — high quality</SelectItem>
-                            <SelectItem value="lt">422 LT — lighter</SelectItem>
-                            <SelectItem value="proxy">422 Proxy — offline edits</SelectItem>
-                          </SelectContent>
-                        </Select>
-                        <span className="text-[11px] text-subtle-foreground">
-                          10-bit 4:2:2 intra-only; audio is uncompressed PCM.
-                        </span>
-                      </label>
-                    ) : (
-                      <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                        Codec
-                        <Select
-                          value={exportSettings?.codec ?? "h264"}
-                          onValueChange={(value) => onCodecChange?.(value as "h264" | "hevc")}
-                          disabled={isRunning}
-                        >
-                          <SelectTrigger
-                            aria-label="Export codec"
-                            className="border-border bg-background text-xs text-foreground"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="h264">H.264 (AVC)</SelectItem>
-                            <SelectItem value="hevc">H.265 (HEVC)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </label>
-                    )}
-                    {isProRes ? null : (
-                      <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                        Encoder
-                        <Select
-                          value={exportSettings?.encoder ?? "auto"}
-                          onValueChange={(value) =>
-                            onEncoderChange?.(value as ExportEncoderPreference)
-                          }
-                          disabled={isRunning}
-                        >
-                          <SelectTrigger
-                            aria-label="Export encoder"
-                            className="border-border bg-background text-xs text-foreground"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="auto">Auto (hardware when available)</SelectItem>
-                            <SelectItem value="software">Software (x264/x265)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                        {hardwareEncoderName ? (
-                          <span className="flex items-center gap-1.5 text-[11px] text-subtle-foreground">
-                            <Zap className="size-3 text-track-screen" aria-hidden />
-                            {hardwareEncoderName} detected and will be used by Auto
-                          </span>
-                        ) : null}
-                      </label>
-                    )}
-                    <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                      Renderer
-                      <Select
-                        value={exportSettings?.renderer ?? "auto"}
-                        onValueChange={(value) =>
-                          onRendererChange?.(value as ExportRendererPreference)
-                        }
-                        disabled={isRunning}
-                      >
-                        <SelectTrigger
-                          aria-label="Export renderer"
-                          className="border-border bg-background text-xs text-foreground"
-                        >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="auto">Auto (GPU when supported)</SelectItem>
-                          <SelectItem value="gpu">GPU compositor</SelectItem>
-                          <SelectItem value="compatibility">FFmpeg compatibility</SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <span className="text-[11px] text-subtle-foreground">
-                        Auto composites on the GPU and falls back to the FFmpeg path for exports it
-                        does not fully support, or if the GPU is unavailable.
-                      </span>
-                    </label>
-                  </>
-                ) : null}
-
-                <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                  Caption delivery
-                  <Select
-                    value={captionMode}
-                    onValueChange={(value) => onCaptionModeChange?.(value as RenderCaptionMode)}
-                    disabled={isRunning}
-                  >
-                    <SelectTrigger
-                      aria-label="Caption output mode"
-                      className="border-border bg-background text-xs text-foreground"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="burn-in">Burn into video</SelectItem>
-                      {!isAnimation ? (
-                        <SelectItem value="sidecar">Write SRT sidecar</SelectItem>
-                      ) : null}
-                      <SelectItem value="none">Do not export captions</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </label>
-                <p className="text-[11px] leading-relaxed text-subtle-foreground">
-                  Canvas transforms, camera, cursor, captions, masks, audio fades, speed, and
-                  timeline gaps are resolved from the saved project.
-                </p>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-surface mb-4">
             <button
               type="button"
-              onClick={() => setChaptersAccordionOpen((previous) => !previous)}
-              className="flex w-full items-center justify-between p-4 text-xs font-bold uppercase tracking-wider text-muted-foreground hover:bg-overlay"
+              role="tab"
+              aria-selected={effectiveTab === "video"}
+              onClick={() => setActiveTab("video")}
+              className={tabButtonClass("video")}
             >
-              <span className="flex items-center gap-2 font-label">
-                <Bookmark className="size-4 text-primary" aria-hidden />
-                Chapters and Markers
-                {!isPro && markers.length > 0 ? <ProBadge /> : null}
-              </span>
-              <div className="flex items-center gap-2">
-                <Badge variant="outline" className="text-[10px] font-normal">
-                  {markers.length} {markers.length === 1 ? "marker" : "markers"}
-                </Badge>
-                {chaptersAccordionOpen ? (
-                  <ChevronUp className="size-4" />
-                ) : (
-                  <ChevronDown className="size-4" />
-                )}
-              </div>
+              <SlidersHorizontal className="size-3.5 shrink-0" aria-hidden />
+              <span>Video &amp; Audio</span>
             </button>
-            {chaptersAccordionOpen ? (
-              <div className="flex flex-col gap-5 border-t border-border p-5">
-                {!isAnimation ? (
-                  <label className="flex flex-col gap-1.5 text-xs text-subtle-foreground">
-                    <span className="flex items-center gap-2">
-                      Chapter delivery
-                      {!isPro ? <ProBadge /> : null}
-                    </span>
-                    <Select
-                      value={chapterMode}
-                      onValueChange={(value) => {
-                        // Chapter output is Pro; "none" stays available on Free.
-                        if (!isPro && value !== "none") {
-                          openUpgradeDialog(["chapters"])
-                          return
-                        }
-                        onChapterModeChange?.(value as RenderChapterMode)
-                      }}
-                      disabled={isRunning}
-                    >
-                      <SelectTrigger
-                        aria-label="Chapter export mode"
-                        className="border-border bg-background text-xs text-foreground"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="embed">Embed in MP4 metadata (Recommended)</SelectItem>
-                        <SelectItem value="sidecar">
-                          Write YouTube chapter file (.chapters.txt)
-                        </SelectItem>
-                        <SelectItem value="both">Embed MP4 & write YouTube chapter file</SelectItem>
-                        <SelectItem value="none">Do not export chapters</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </label>
-                ) : (
-                  <p className="text-xs text-subtle-foreground">
-                    {isWebp ? "WebP" : "GIF"} containers do not support embedded chapter tracks. You
-                    can still copy YouTube chapter timestamps below.
-                  </p>
-                )}
 
-                {youtubeChapterText ? (
-                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-dim p-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-foreground">
-                        YouTube Timestamps
-                      </span>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 gap-1.5 text-xs"
-                        onClick={() => {
-                          if (!isPro) {
-                            openUpgradeDialog(["chapters"])
-                            return
-                          }
-                          void handleCopyYouTubeChapters()
-                        }}
-                      >
-                        {copiedTimestamps ? (
-                          <>
-                            <Check className="size-3.5 text-success" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="size-3.5" />
-                            <span>Copy timestamps</span>
-                            {!isPro ? <ProBadge /> : null}
-                          </>
-                        )}
-                      </Button>
-                    </div>
-                    <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded border border-border/60 bg-background p-2.5 font-mono text-[11px] text-subtle-foreground select-text">
-                      {youtubeChapterText}
-                    </pre>
-                    <p className="text-[11px] text-muted-foreground">
-                      Paste these timestamps into your video description to enable video chapters.
-                    </p>
-                    {!chaptersMeetYouTubeRules ? (
-                      <p className="flex items-center gap-1.5 text-[11px] font-medium text-warning">
-                        <Bookmark className="size-3 shrink-0" aria-hidden />
-                        YouTube requires 3+ chapters spaced at least 10 seconds apart — these may
-                        not render as chapters.
-                      </p>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="rounded-lg border border-dashed border-border bg-surface-dim p-3.5 text-xs text-subtle-foreground">
-                    No markers on the timeline yet. Add one with the flag button, the &quot;M&quot;
-                    shortcut, or by double-clicking the time ruler — markers become export chapters
-                    and YouTube timestamps.
-                  </div>
-                )}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-surface">
             <button
               type="button"
-              onClick={() => setAudioAccordionOpen((previous) => !previous)}
-              className="flex w-full items-center justify-between p-4 text-xs font-bold uppercase tracking-wider text-muted-foreground hover:bg-overlay"
+              role="tab"
+              aria-selected={effectiveTab === "overlays"}
+              onClick={() => setActiveTab("overlays")}
+              className={tabButtonClass("overlays")}
             >
-              <span className="flex items-center gap-2 font-label">
-                <Pause className="size-4 text-track-mic" aria-hidden />
-                Audio
-              </span>
-              {audioAccordionOpen ? (
-                <ChevronUp className="size-4" />
-              ) : (
-                <ChevronDown className="size-4" />
-              )}
+              <Subtitles className="size-3.5 shrink-0" aria-hidden />
+              <span>Captions &amp; Keys</span>
             </button>
-            {audioAccordionOpen ? (
-              <div className="flex flex-col gap-4 border-t border-border p-5 text-xs text-subtle-foreground">
-                <p>
-                  {isAnimation
-                    ? `Animated ${isWebp ? "WebP" : "GIF"} files do not support audio tracks. The exported file will be video-only.`
-                    : "Audio tracks use the saved mute, solo, gain, fade, role, and speed settings."}
-                </p>
-              </div>
-            ) : null}
-          </div>
 
-          {/* Keystroke overlay (Pro): only renders when the recording captured
-              modifier combos — the badge toggle is harmless otherwise. */}
-          {exportSettings ? (
-            <div className="overflow-hidden rounded-xl border border-border bg-surface">
-              <div className="flex w-full items-center justify-between p-4">
-                <span className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground font-label">
-                  <Keyboard className="size-4 text-primary" aria-hidden />
-                  Keystroke badges
-                  {!isPro ? <ProBadge /> : null}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === "chapters"}
+              onClick={() => setActiveTab("chapters")}
+              className={tabButtonClass("chapters")}
+            >
+              <Bookmark className="size-3.5 shrink-0" aria-hidden />
+              <span>Chapters</span>
+              {markers.length > 0 ? (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-overlay px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {markers.length}
                 </span>
-                <Switch
-                  checked={exportSettings.keystrokeOverlay.enabled}
-                  disabled={isRunning}
-                  aria-label="Keystroke badges"
-                  onCheckedChange={(enabled) => {
-                    if (enabled && !isPro) {
-                      openUpgradeDialog(["keystroke-overlay"])
-                      return
-                    }
-                    onKeystrokeOverlayChange?.({ enabled })
-                  }}
+              ) : null}
+            </button>
+
+            {canPublishYouTube ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "publish"}
+                onClick={() => setActiveTab("publish")}
+                className={tabButtonClass("publish")}
+              >
+                <SquarePlay className="size-3.5 shrink-0" aria-hidden />
+                <span>Publish</span>
+                {exportSettings?.youtubePublish?.enabled ? (
+                  <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
+                ) : null}
+              </button>
+            ) : null}
+
+            {exportJob ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "status"}
+                onClick={() => setActiveTab("status")}
+                className={tabButtonClass("status")}
+              >
+                {isRunning ? (
+                  <span className="relative flex size-2 shrink-0" aria-hidden>
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
+                    <span className="relative inline-flex size-2 rounded-full bg-primary" />
+                  </span>
+                ) : exportJob.status === "completed" ? (
+                  <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden />
+                ) : exportJob.status === "failed" ? (
+                  <AlertCircle className="size-3.5 shrink-0 text-recording" aria-hidden />
+                ) : null}
+                <span>{isRunning ? `Export Status ${exportPercent}%` : "Export Status"}</span>
+              </button>
+            ) : null}
+          </nav>
+
+          {/* Active tab panel */}
+          <div role="tabpanel" className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+            <div className="mx-auto max-w-3xl">
+              {effectiveTab === "presets" ? (
+                <ExportPresetsPanel
+                  container={container}
+                  presets={presets}
+                  selectedPreset={selectedPreset}
+                  proPresets={PRO_PRESETS}
+                  isPro={isPro}
+                  isRunning={isRunning}
+                  isGif={isGif}
+                  isWebp={isWebp}
+                  isProRes={isProRes}
+                  isAnimation={isAnimation}
+                  animationMaxDurationMs={ANIMATION_MAX_DURATION_MS}
+                  canvas={canvas}
+                  durationMs={durationMs}
+                  rangeStart={rangeStart}
+                  rangeEnd={rangeEnd}
+                  selectedRange={selectedRange}
+                  isPresetSupported={isPresetSupported}
+                  onFormatChange={handleFormatChange}
+                  onSelectPreset={selectPreset}
+                  onUpdateRange={updateRange}
                 />
-              </div>
-              {exportSettings.keystrokeOverlay.enabled ? (
-                <p className="border-t border-border px-5 py-3 text-xs text-subtle-foreground">
-                  Modifier combos recorded during capture (Ctrl+C, Alt+Tab…) appear as keycap badges
-                  — position, size, stack, and theme are configured under Keys in the editor. Plain
-                  typing is never recorded or shown.
-                </p>
+              ) : null}
+
+              {effectiveTab === "video" ? (
+                <ExportVideoAudioPanel
+                  canvas={canvas}
+                  exportSettings={exportSettings}
+                  resolution={resolution}
+                  resolutionOptions={resolutionOptions}
+                  proResolutions={PRO_RESOLUTIONS}
+                  frameRate={frameRate}
+                  isPro={isPro}
+                  isRunning={isRunning}
+                  isGif={isGif}
+                  isWebp={isWebp}
+                  isProRes={isProRes}
+                  isAnimation={isAnimation}
+                  hardwareEncoderName={hardwareEncoderName}
+                  onSelectResolution={selectResolution}
+                  onFrameRateChange={onFrameRateChange}
+                  onCodecChange={onCodecChange}
+                  onProresProfileChange={onProresProfileChange}
+                  onEncoderChange={onEncoderChange}
+                  onRendererChange={onRendererChange}
+                />
+              ) : null}
+
+              {effectiveTab === "overlays" ? (
+                <ExportOverlaysPanel
+                  captionMode={captionMode}
+                  exportSettings={exportSettings}
+                  isAnimation={isAnimation}
+                  isPro={isPro}
+                  isRunning={isRunning}
+                  onCaptionModeChange={onCaptionModeChange}
+                  onKeystrokeOverlayChange={onKeystrokeOverlayChange}
+                  onOpenUpgradeDialog={openUpgradeDialog}
+                />
+              ) : null}
+
+              {effectiveTab === "chapters" ? (
+                <ExportChaptersPanel
+                  chapterMode={chapterMode}
+                  markerCount={markers.length}
+                  youtubeChapterText={youtubeChapterText}
+                  chaptersMeetYouTubeRules={chaptersMeetYouTubeRules}
+                  copiedTimestamps={copiedTimestamps}
+                  isAnimation={isAnimation}
+                  isWebp={isWebp}
+                  isPro={isPro}
+                  isRunning={isRunning}
+                  onChapterModeChange={onChapterModeChange}
+                  onCopyTimestamps={() => void handleCopyYouTubeChapters()}
+                  onOpenUpgradeDialog={openUpgradeDialog}
+                />
+              ) : null}
+
+              {effectiveTab === "publish" && canPublishYouTube ? (
+                <YouTubePublishCard
+                  exportJob={exportJob}
+                  projectName={projectName ?? "RecordForge export"}
+                  markers={markers}
+                  disabled={isRunning}
+                  autoPublish={exportSettings?.youtubePublish}
+                  onAutoPublishChange={onYouTubePublishChange}
+                  onRetryDelivery={
+                    onRetryDelivery ? () => void onRetryDelivery("youtube") : undefined
+                  }
+                  onCancelDelivery={onCancelExport ? () => void onCancelExport() : undefined}
+                  deliveryProgress={deliveryProgress.youtube}
+                />
+              ) : null}
+
+              {effectiveTab === "status" && exportJob ? (
+                <div className="flex flex-col gap-4">
+                  {renderNotes.length > 0 ? (
+                    <div
+                      className="flex flex-col gap-1 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs text-subtle-foreground"
+                      role="status"
+                    >
+                      <span className="font-semibold text-foreground">
+                        Rendered with simplifications
+                      </span>
+                      <ul className="flex list-disc flex-col gap-0.5 pl-4">
+                        {renderNotes.map((note) => (
+                          <li key={`${note.effect}-${note.reason}`}>{note.reason}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+
+                  <ExportProgressCard
+                    job={exportJob}
+                    projectName={projectName}
+                    canvas={canvas}
+                    durationMs={durationMs}
+                    exportSettings={exportSettings}
+                    hardwareEncoderName={hardwareEncoderName}
+                    selectedPreset={selectedPreset}
+                    onCancel={onCancelExport ? () => void onCancelExport() : undefined}
+                    onRetry={onRetryExport ? () => void onRetryExport() : undefined}
+                    onReveal={onRevealExport ? () => void onRevealExport() : undefined}
+                    onUploadCloud={() => setUploadDialogOpen(true)}
+                  />
+                </div>
               ) : null}
             </div>
-          ) : null}
-
-          {/* YouTube publishing (Pro): auto-publish runs inside the export
-              job; the manual section re-uploads the finished MP4. */}
-          {!isAnimation && !isProRes ? (
-            <YouTubePublishCard
-              exportJob={exportJob}
-              projectName={projectName ?? "RecordForge export"}
-              markers={markers}
-              disabled={isRunning}
-              autoPublish={exportSettings?.youtubePublish}
-              onAutoPublishChange={onYouTubePublishChange}
-              onRetryDelivery={onRetryDelivery ? () => void onRetryDelivery("youtube") : undefined}
-              onCancelDelivery={onCancelExport ? () => void onCancelExport() : undefined}
-              deliveryProgress={deliveryProgress.youtube}
-            />
-          ) : null}
-        </div>
-      </div>
-
-      <div className="shrink-0 border-t border-border bg-background/95 px-8 py-3 shadow-2xl backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
-          <div className="flex min-w-0 flex-col">
-            <span className="text-[10px] font-label font-bold uppercase tracking-wider text-subtle-foreground">
-              Summary
-            </span>
-            <span className="truncate font-mono text-xs font-semibold text-foreground">
-              {projectName} ·{" "}
-              {canvas ? `${canvas.width}×${canvas.height} · ${canvas.fps}fps` : "Source canvas"} ·{" "}
-              {isWebp
-                ? "Animated WebP (looping)"
-                : isGif
-                  ? "Animated GIF (looping)"
-                  : (exportSettings?.codec?.toUpperCase() ?? "H264")}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-3">
-            <Button variant="secondary" onClick={onBack} disabled={isRunning}>
-              Back to editor
-            </Button>
-            <Button
-              onClick={() => void handleStartExport()}
-              disabled={isStarting || isRunning || !canStart}
-            >
-              <Play className="mr-2 size-3.5 fill-current" aria-hidden />
-              {isStarting
-                ? "Choosing destination…"
-                : isRunning
-                  ? `Exporting ${exportPercent}%`
-                  : "Choose destination"}
-            </Button>
           </div>
         </div>
+
+        {/* Right pane: always-visible summary & pinned action dock */}
+        <ExportSummaryRail
+          container={container}
+          presetLabel={presetLabel}
+          outputFormat={outputFormat}
+          durationMs={durationMs}
+          selectedPreset={selectedPreset}
+          selectedRange={selectedRange}
+          exportSettings={exportSettings}
+          captionMode={captionMode}
+          chapterMode={chapterMode}
+          markerCount={markers.length}
+          hardwareEncoderName={hardwareEncoderName}
+          isAnimation={isAnimation}
+          isWebp={isWebp}
+          isProRes={isProRes}
+          canStart={canStart}
+          animationDurationBlocked={animationDurationBlocked}
+          isStarting={isStarting}
+          isRunning={isRunning}
+          exportPercent={exportPercent}
+          onSelectTab={setActiveTab}
+          onStartExport={() => void handleStartExport()}
+          onBack={onBack}
+        />
       </div>
 
       <UploadDialog

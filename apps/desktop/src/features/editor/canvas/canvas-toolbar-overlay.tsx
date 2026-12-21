@@ -1,23 +1,40 @@
-import { useMemo, useState } from "react"
+import { useState, type KeyboardEvent, type PointerEvent } from "react"
 import type { CanvasAspectRatio } from "@recordforge/contracts"
 import { createUpdateCanvasCommand } from "@recordforge/editor-core"
-import { Button, cn } from "@recordforge/ui"
-import {
-  ChevronDown,
-  ChevronUp,
-  Eye,
-  Focus,
-  LayoutTemplate,
-  Monitor,
-  Smartphone,
-  Square,
-  Tv,
-} from "lucide-react"
+import { Kbd, Popover, PopoverContent, PopoverTrigger, SliderField, cn } from "@recordforge/ui"
+import { Check, ChevronDown, Eye, Focus, Frame } from "lucide-react"
 import { useTimelineStore } from "../../../stores/timeline-store"
 import { ASPECT_RATIO_OPTIONS } from "../panels/layout/aspect-ratio-selector"
 import { useScreenFramingStatus } from "../panels/layout/screen-framing-state"
 
 const PADDING_PRESETS = [0, 24, 48, 64]
+
+const ASPECT_GLYPH_CLASSES: Record<CanvasAspectRatio, string> = {
+  "16:9": "w-4 h-2.5",
+  "9:16": "w-2.5 h-4",
+  "1:1": "w-3.5 h-3.5",
+  "5:4": "w-4 h-3",
+  "4:5": "w-3 h-4",
+}
+
+interface AspectFrameGlyphProps {
+  ratio: CanvasAspectRatio
+  active?: boolean
+}
+
+/** Proportional miniature frame outline matching each canvas aspect ratio. */
+function AspectFrameGlyph({ ratio, active = false }: AspectFrameGlyphProps) {
+  return (
+    <span
+      className={cn(
+        "inline-block shrink-0 rounded-[2px] border-[1.5px] transition-colors",
+        ASPECT_GLYPH_CLASSES[ratio] ?? "w-3.5 h-3.5",
+        active ? "border-primary bg-primary/15" : "border-muted-foreground/70 bg-transparent",
+      )}
+      aria-hidden
+    />
+  )
+}
 
 interface CanvasToolbarOverlayProps {
   className?: string
@@ -26,39 +43,21 @@ interface CanvasToolbarOverlayProps {
 }
 
 /**
- * Floating on-canvas direct layout toolbar providing 1-click aspect ratio switching,
- * canvas resolution badge, and padding presets directly over the canvas monitor.
+ * Single-row studio framing bar docked above the monitor canvas. Provides
+ * popover pickers for aspect ratio (with live resolution readout) and padding,
+ * plus Smart fill and hold-to-peek controls when framing applies.
  */
 export function CanvasToolbarOverlay({ className, onPeekActiveChange }: CanvasToolbarOverlayProps) {
   const engine = useTimelineStore((state) => state.engine)
   const draftTimeline = useTimelineStore((state) => state.draftTimeline)
   const timeline = draftTimeline ?? engine?.history.present ?? null
   const execute = useTimelineStore((state) => state.execute)
-  const selection = useTimelineStore((state) => state.view.selection)
   const projectAssets = useTimelineStore((state) => state.project?.assets)
   const cursorEngine = useTimelineStore((state) => state.cursorEngine)
-  const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null)
   const framingStatus = useScreenFramingStatus(timeline, projectAssets, cursorEngine)
 
-  const isOverlaySelected = useMemo(() => {
-    if (!selection || selection.kind !== "clip" || !timeline) return false
-    const ids =
-      selection.clipIds.length > 0
-        ? selection.clipIds
-        : selection.primaryClipId
-          ? [selection.primaryClipId]
-          : []
-    return timeline.tracks.some(
-      (t) =>
-        (t.kind === "titles" ||
-          t.kind === "annotations" ||
-          t.kind === "graphics" ||
-          t.kind === "overlay") &&
-        t.clips.some((c) => ids.includes(c.id)),
-    )
-  }, [selection, timeline])
-
-  const effectiveCollapsed = userCollapsed ?? isOverlaySelected
+  const [ratioOpen, setRatioOpen] = useState(false)
+  const [isPeeking, setIsPeeking] = useState(false)
 
   if (!timeline) return null
 
@@ -77,6 +76,7 @@ export function CanvasToolbarOverlay({ className, onPeekActiveChange }: CanvasTo
         height: option.height,
       }),
     )
+    setRatioOpen(false)
   }
 
   const handleSelectPadding = (padding: number) => {
@@ -86,6 +86,7 @@ export function CanvasToolbarOverlay({ className, onPeekActiveChange }: CanvasTo
   const showFramingControls = Boolean(
     framingStatus && (framingStatus.eligible || framingStatus.pinned),
   )
+
   const handleToggleSmartFill = () => {
     if (!framingStatus) return
     execute(
@@ -97,181 +98,191 @@ export function CanvasToolbarOverlay({ className, onPeekActiveChange }: CanvasTo
       }),
     )
   }
+
+  const setPeek = (active: boolean) => {
+    setIsPeeking(active)
+    onPeekActiveChange?.(active)
+  }
+
   const peekHandlers = onPeekActiveChange
     ? {
-        onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+        onPointerDown: (event: PointerEvent<HTMLButtonElement>) => {
           if (event.button !== 0) return
           event.currentTarget.setPointerCapture?.(event.pointerId)
-          onPeekActiveChange(true)
+          setPeek(true)
         },
-        onPointerUp: () => onPeekActiveChange(false),
-        onPointerCancel: () => onPeekActiveChange(false),
-        onLostPointerCapture: () => onPeekActiveChange(false),
-        onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+        onPointerUp: () => setPeek(false),
+        onPointerCancel: () => setPeek(false),
+        onLostPointerCapture: () => setPeek(false),
+        onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
           if ((event.key === " " || event.key === "Enter") && !event.repeat) {
             event.preventDefault()
-            onPeekActiveChange(true)
+            setPeek(true)
           }
         },
-        onKeyUp: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+        onKeyUp: (event: KeyboardEvent<HTMLButtonElement>) => {
           if (event.key === " " || event.key === "Enter") {
             event.preventDefault()
-            onPeekActiveChange(false)
+            setPeek(false)
           }
         },
-        onBlur: () => onPeekActiveChange(false),
+        onBlur: () => setPeek(false),
       }
     : {}
 
-  const getRatioIcon = (ratio: CanvasAspectRatio) => {
-    switch (ratio) {
-      case "16:9":
-        return <Monitor className="size-3" aria-hidden />
-      case "9:16":
-      case "4:5":
-        return <Smartphone className="size-3" aria-hidden />
-      case "1:1":
-        return <Square className="size-3" aria-hidden />
-      case "5:4":
-        return <Tv className="size-3" aria-hidden />
-      default:
-        return <LayoutTemplate className="size-3" aria-hidden />
-    }
-  }
+  const triggerClassName =
+    "h-7 inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground shadow-e1 whitespace-nowrap transition-colors hover:border-border-strong hover:bg-surface-dim focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 cursor-pointer"
 
   return (
     <div
-      className={cn(
-        "pointer-events-auto absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 rounded-full border border-border/70 bg-background/80 px-2 py-1 shadow-e3 backdrop-blur-md transition-all",
-        className,
-      )}
+      className={cn("flex h-8 shrink-0 items-center justify-between gap-2", className)}
       role="toolbar"
-      aria-label="Direct canvas layout framing controls"
+      aria-label="Canvas framing controls"
     >
-      {effectiveCollapsed ? (
-        <button
-          type="button"
-          onClick={() => setUserCollapsed(false)}
-          className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-          title="Expand canvas framing toolbar"
-        >
-          {getRatioIcon(currentRatio)}
-          <span className="font-mono text-[10px] font-semibold text-foreground">
-            {currentRatio}
-          </span>
-          <ChevronDown className="size-3 opacity-60" aria-hidden />
-        </button>
-      ) : (
-        <>
-          {/* Aspect Ratio Selector Pills */}
-          <div className="flex items-center gap-0.5" role="radiogroup" aria-label="Aspect ratio">
-            {ASPECT_RATIO_OPTIONS.map((opt) => {
-              const isSelected = currentRatio === opt.value
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={isSelected}
-                  title={`${opt.label} (${opt.resolution}) — ${opt.sublabel}`}
-                  onClick={() => handleSelectRatio(opt.value)}
-                  className={cn(
-                    "flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-all",
-                    isSelected
-                      ? "bg-primary text-primary-foreground shadow-xs font-semibold"
-                      : "text-subtle-foreground hover:bg-surface-hover hover:text-foreground",
-                  )}
-                >
-                  {getRatioIcon(opt.value)}
-                  <span className="font-mono text-[10px]">{opt.label}</span>
-                </button>
-              )
-            })}
-          </div>
+      {/* Left zone: aspect ratio & padding pickers */}
+      <div className="flex min-w-0 items-center gap-1.5">
+        <Popover open={ratioOpen} onOpenChange={setRatioOpen}>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className={triggerClassName}
+              title={`Aspect ratio ${currentRatio} (${timeline.canvas.width}×${timeline.canvas.height})`}
+            >
+              <AspectFrameGlyph ratio={currentRatio} active />
+              <span className="font-mono text-[11px] font-semibold tabular-nums">
+                {currentRatio}
+              </span>
+              <span className="hidden text-border-strong sm:inline" aria-hidden>
+                ·
+              </span>
+              <span className="hidden font-mono text-[11px] text-muted-foreground tabular-nums sm:inline">
+                {timeline.canvas.width}×{timeline.canvas.height}
+              </span>
+              <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-64 rounded-lg p-1.5">
+            <div className="px-2 py-1 text-[11px] font-medium text-subtle-foreground">
+              Aspect ratio
+            </div>
+            <div className="flex flex-col gap-0.5" role="radiogroup" aria-label="Aspect ratio">
+              {ASPECT_RATIO_OPTIONS.map((opt) => {
+                const isSelected = currentRatio === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => handleSelectRatio(opt.value)}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
+                      isSelected
+                        ? "bg-primary/10 text-foreground"
+                        : "text-foreground hover:bg-overlay",
+                    )}
+                  >
+                    <span className="flex size-6 shrink-0 items-center justify-center rounded-sm bg-surface-dim">
+                      <AspectFrameGlyph ratio={opt.value} active={isSelected} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold">{opt.label}</span>
+                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {opt.resolution}
+                        </span>
+                      </span>
+                      <span className="block truncate text-[11px] text-muted-foreground">
+                        {opt.sublabel}
+                      </span>
+                    </span>
+                    {isSelected ? (
+                      <Check className="size-3.5 shrink-0 text-primary" aria-hidden />
+                    ) : null}
+                  </button>
+                )
+              })}
+            </div>
+          </PopoverContent>
+        </Popover>
 
-          <div className="h-3 w-px bg-border/80" aria-hidden />
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className={triggerClassName}
+              title={`Canvas padding (${currentPadding}px)`}
+            >
+              <Frame className="size-3.5 text-muted-foreground" aria-hidden />
+              <span className="hidden text-muted-foreground md:inline">Padding</span>
+              <span className="font-mono text-[11px] font-semibold tabular-nums">
+                {currentPadding}px
+              </span>
+              <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-60 rounded-lg p-3">
+            <SliderField
+              label="Canvas padding"
+              value={currentPadding}
+              min={0}
+              max={160}
+              step={4}
+              unit="px"
+              onValueChange={handleSelectPadding}
+              presets={PADDING_PRESETS.map((p) => ({ value: p, label: `${p}px` }))}
+            />
+          </PopoverContent>
+        </Popover>
+      </div>
 
-          {/* Quick Padding Presets */}
-          <div className="flex items-center gap-0.5" aria-label="Canvas padding">
-            {PADDING_PRESETS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                title={`Canvas Padding ${p}px`}
-                onClick={() => handleSelectPadding(p)}
-                className={cn(
-                  "rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
-                  currentPadding === p
-                    ? "bg-surface-dim text-foreground font-bold shadow-xs border border-border"
-                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                )}
-              >
-                {p === 0 ? "0" : `${p}`}
-              </button>
-            ))}
-          </div>
-
-          <div className="h-3 w-px bg-border/80" aria-hidden />
-
-          {/* Smart fill (follow cursor) toggle + hold-to-peek */}
-          {showFramingControls && framingStatus ? (
-            <>
-              <button
-                type="button"
-                aria-pressed={framingStatus.checked}
-                title={
-                  framingStatus.pinned
-                    ? "Smart fill (Follow cursor) is pinned — reset to Auto in the Layout panel"
-                    : "Smart fill (Follow cursor) — fills the canvas and follows the cursor when no camera is on stage"
-                }
-                onClick={handleToggleSmartFill}
-                className={cn(
-                  "flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer",
-                  framingStatus.checked
-                    ? "bg-primary text-primary-foreground shadow-xs font-semibold"
-                    : "text-subtle-foreground hover:bg-surface-hover hover:text-foreground",
-                )}
-              >
-                <Focus className="size-3" aria-hidden />
-                <span>Smart fill</span>
-              </button>
-              {onPeekActiveChange ? (
-                <button
-                  type="button"
-                  title="Hold to show the full recording [\]"
-                  aria-label="Hold to show the full recording"
-                  className="flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-subtle-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
-                  {...peekHandlers}
-                >
-                  <Eye className="size-3" aria-hidden />
-                  <span>Peek</span>
-                  <span className="font-mono text-[9px] opacity-70" aria-hidden>
-                    \
-                  </span>
-                </button>
-              ) : null}
-              <div className="h-3 w-px bg-border/80" aria-hidden />
-            </>
-          ) : null}
-
-          {/* Current Resolution Badge */}
-          <span className="font-mono text-[9px] text-muted-foreground px-1">
-            {timeline.canvas.width}×{timeline.canvas.height}
-          </span>
-
-          {/* Collapse Button */}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="size-5 p-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setUserCollapsed(true)}
-            title="Collapse toolbar"
-            aria-label="Collapse toolbar"
+      {/* Right zone: Smart fill toggle + hold-to-peek */}
+      {showFramingControls && framingStatus ? (
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            aria-pressed={framingStatus.checked}
+            title={
+              framingStatus.pinned
+                ? "Smart fill (Follow cursor) is pinned — reset to Auto in the Layout panel"
+                : "Smart fill (Follow cursor) — fills the canvas and follows the cursor when no camera is on stage"
+            }
+            onClick={handleToggleSmartFill}
+            className={cn(
+              "h-7 inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 cursor-pointer",
+              framingStatus.checked
+                ? "border-primary/35 bg-primary/10 text-primary hover:bg-primary/15"
+                : "border-border bg-surface text-muted-foreground shadow-e1 hover:border-border-strong hover:bg-surface-dim hover:text-foreground",
+            )}
           >
-            <ChevronUp className="size-3" aria-hidden />
-          </Button>
-        </>
-      )}
+            <Focus className="size-3.5 shrink-0" aria-hidden />
+            <span>Smart fill</span>
+            {framingStatus.checked ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
+            ) : null}
+          </button>
+
+          {onPeekActiveChange ? (
+            <button
+              type="button"
+              title="Hold to show the full recording [\]"
+              aria-label="Hold to show the full recording"
+              className={cn(
+                "h-7 inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 cursor-pointer",
+                isPeeking
+                  ? "border-primary/35 bg-primary/10 text-primary"
+                  : "border-border bg-surface text-muted-foreground shadow-e1 hover:border-border-strong hover:bg-surface-dim hover:text-foreground",
+              )}
+              {...peekHandlers}
+            >
+              <Eye className="size-3.5 shrink-0" aria-hidden />
+              <span>Peek</span>
+              <Kbd className="h-4 min-w-4 px-1 text-[10px]">\</Kbd>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }
