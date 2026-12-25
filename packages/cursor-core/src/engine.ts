@@ -100,6 +100,10 @@ const ADAPTIVE_SPEED_REF_PX_PER_SEC = 2000
 // fixed interval rather than the telemetry's declared rate, so a preset feels
 // identical on 60 Hz and 120 Hz captures.
 const SMOOTHING_REFERENCE_INTERVAL_MS = 1_000 / 60
+// Half-width of the symmetric window for cursor velocity estimation (48 ms total).
+const SPEED_WINDOW_HALF_MS = 24
+// Matched bandwidth exponent for the two-stage zero-phase smoother.
+const SMOOTHING_STAGE_EXPONENT = Math.SQRT2
 const IDLE_FADE_IN_MS = 150
 
 // Button-aware press model. Mirrors packages/cursor-engine/src/lib.rs.
@@ -158,6 +162,26 @@ function springStep(
     target + d * (e0 * cos + ((v + zeta * omega * e0) / wd) * sin),
     d * (v * cos - ((omega * omega * e0 + zeta * omega * v) / wd) * sin),
   ]
+}
+
+/**
+ * Weighted harmonic-mean slope (Fritsch-Butland / Brodlie) for monotone cubic
+ * Hermite interpolation. Mirrors Rust `monotone_slope`: returns 0 at extrema
+ * so the cursor never dips before starts or overshoots stops/reversals.
+ */
+function monotoneSlope(
+  pPrev: number,
+  p0: number,
+  p1: number,
+  dtPrev: number,
+  dtCurr: number,
+): number {
+  const mPrev = (p0 - pPrev) / dtPrev
+  const mCurr = (p1 - p0) / dtCurr
+  if (mPrev * mCurr <= 0) return 0
+  const w1 = 2 * dtCurr + dtPrev
+  const w2 = dtCurr + 2 * dtPrev
+  return (w1 + w2) / (w1 / mPrev + w2 / mCurr)
 }
 
 // Shared by the TS engine and the WASM wrapper: motion-plan evaluation is pure
@@ -463,6 +487,46 @@ export function createCursorEngine(
     }
   }
 
+  // Symmetric time-windowed velocity (48 ms total window), O(n) per segment.
+  // Mirrors packages/cursor-engine/src/lib.rs.
+  let segStartIdx = 0
+  while (segStartIdx < count) {
+    const segEndIdx = segmentEndIndex[segStartIdx]
+    if (segStartIdx === segEndIdx) {
+      prepared[segStartIdx].speedPxPerSec = 0
+    } else {
+      let lo = segStartIdx
+      let hi = segStartIdx
+      for (let i = segStartIdx; i <= segEndIdx; i++) {
+        const tI = prepared[i].tMs
+        while (lo < i && tI - prepared[lo + 1].tMs >= SPEED_WINDOW_HALF_MS) {
+          lo += 1
+        }
+        if (lo === i || tI - prepared[lo].tMs < SPEED_WINDOW_HALF_MS) {
+          lo = segStartIdx
+        }
+        while (hi < segEndIdx && prepared[hi].tMs - tI < SPEED_WINDOW_HALF_MS) {
+          hi += 1
+        }
+        let effLo = lo
+        let effHi = hi
+        if (effLo === effHi) {
+          if (i > segStartIdx) effLo = i - 1
+          else effHi = i + 1
+        }
+        const dt = prepared[effHi].tMs - prepared[effLo].tMs
+        if (dt > 0) {
+          const dx = prepared[effHi].denoisedX - prepared[effLo].denoisedX
+          const dy = prepared[effHi].denoisedY - prepared[effLo].denoisedY
+          prepared[i].speedPxPerSec = (Math.hypot(dx, dy) / dt) * 1000
+        } else {
+          prepared[i].speedPxPerSec = 0
+        }
+      }
+    }
+    segStartIdx = segEndIdx + 1
+  }
+
   // Derive [down, up] press windows per button class. A `-held` sample implies
   // an ongoing press, a `-up` or an ordinary sample closes it, and a segment
   // break closes everything at the last event before the gap because the
@@ -549,41 +613,39 @@ export function createCursorEngine(
     return low
   }
 
-  function getSmoothedPositions(
+  function runZeroPhasePass(
     segStart: number,
     segEnd: number,
+    inX: Float64Array,
+    inY: Float64Array,
     alpha: number,
+    pinClicksToDenoised: boolean,
   ): SmoothedPositions {
-    const key = `${segStart}:${segEnd}:${alpha}`
-    const cached = smoothingCache.get(key)
-    if (cached) return cached
-
     const segLen = segEnd - segStart + 1
     const forwardX = new Float64Array(segLen)
     const forwardY = new Float64Array(segLen)
 
-    // Forward pass of zero-phase bidirectional smoothing. This is computed once
-    // per segment/settings pair and reused for every output frame.
-    for (let i = segStart; i <= segEnd; i++) {
-      const relI = i - segStart
-      const ev = prepared[i]
-      const x = ev.denoisedX
-      const y = ev.denoisedY
+    // Forward pass of zero-phase bidirectional smoothing.
+    for (let relI = 0; relI < segLen; relI++) {
+      const absI = segStart + relI
+      const ev = prepared[absI]
+      const x = pinClicksToDenoised && ev.isClickEdge ? ev.denoisedX : inX[relI]
+      const y = pinClicksToDenoised && ev.isClickEdge ? ev.denoisedY : inY[relI]
 
-      if (i === segStart || ev.isClickEdge || alpha >= 1) {
+      if (relI === 0 || ev.isClickEdge) {
         forwardX[relI] = x
         forwardY[relI] = y
       } else {
         const prevFx = forwardX[relI - 1]
         const prevFy = forwardY[relI - 1]
-        const dt = Math.max(1, ev.tMs - prepared[i - 1].tMs)
+        const dt = Math.max(1, ev.tMs - prepared[absI - 1].tMs)
         const rawAlpha = alpha * (1 + ev.speedPxPerSec / ADAPTIVE_SPEED_REF_PX_PER_SEC)
         const sampleAlpha = rawAlpha < 0.05 ? 0.05 : rawAlpha > 1 ? 1 : rawAlpha
-        // Time-based rate: dt measured against the fixed 60 Hz reference so
-        // lambda = 1 - (1-a)^(dt/ref) behaves identically at any capture rate.
+        // Time-based rate against the fixed 60 Hz reference interval so
+        // lambda behaves identically at any capture rate.
         const rawRate = dt / SMOOTHING_REFERENCE_INTERVAL_MS
         const rate = rawRate < 0.1 ? 0.1 : rawRate > 5 ? 5 : rawRate
-        const rawLambda = rate === 1 ? sampleAlpha : 1 - Math.pow(1 - sampleAlpha, rate)
+        const rawLambda = 1 - Math.pow(1 - sampleAlpha, rate * SMOOTHING_STAGE_EXPONENT)
         const lambda = rawLambda < 0.01 ? 0.01 : rawLambda > 1 ? 1 : rawLambda
 
         forwardX[relI] = prevFx + (x - prevFx) * lambda
@@ -601,7 +663,7 @@ export function createCursorEngine(
       const fx = forwardX[relI]
       const fy = forwardY[relI]
 
-      if (relI === segLen - 1 || ev.isClickEdge || alpha >= 1) {
+      if (relI === segLen - 1 || ev.isClickEdge) {
         smoothedX[relI] = fx
         smoothedY[relI] = fy
       } else {
@@ -613,7 +675,7 @@ export function createCursorEngine(
         // Same fixed reference interval as the forward pass.
         const rawRate = dt / SMOOTHING_REFERENCE_INTERVAL_MS
         const rate = rawRate < 0.1 ? 0.1 : rawRate > 5 ? 5 : rawRate
-        const rawLambda = rate === 1 ? sampleAlpha : 1 - Math.pow(1 - sampleAlpha, rate)
+        const rawLambda = 1 - Math.pow(1 - sampleAlpha, rate * SMOOTHING_STAGE_EXPONENT)
         const lambda = rawLambda < 0.01 ? 0.01 : rawLambda > 1 ? 1 : rawLambda
 
         smoothedX[relI] = nextBx + (fx - nextBx) * lambda
@@ -621,7 +683,35 @@ export function createCursorEngine(
       }
     }
 
-    const result = { x: smoothedX, y: smoothedY }
+    return { x: smoothedX, y: smoothedY }
+  }
+
+  function getSmoothedPositions(
+    segStart: number,
+    segEnd: number,
+    alpha: number,
+  ): SmoothedPositions {
+    const key = `${segStart}:${segEnd}:${alpha}`
+    const cached = smoothingCache.get(key)
+    if (cached) return cached
+
+    const segLen = segEnd - segStart + 1
+    const inputX = new Float64Array(segLen)
+    const inputY = new Float64Array(segLen)
+    for (let relI = 0; relI < segLen; relI++) {
+      const ev = prepared[segStart + relI]
+      inputX[relI] = ev.denoisedX
+      inputY[relI] = ev.denoisedY
+    }
+
+    let result: SmoothedPositions
+    if (alpha >= 1) {
+      result = { x: inputX, y: inputY }
+    } else {
+      const stage1 = runZeroPhasePass(segStart, segEnd, inputX, inputY, alpha, false)
+      result = runZeroPhasePass(segStart, segEnd, stage1.x, stage1.y, alpha, true)
+    }
+
     // Settings usually have only the base and strong presets. Bound the cache
     // so unusual per-range values cannot retain unbounded telemetry arrays.
     if (smoothingCache.size >= 8) {
@@ -674,18 +764,19 @@ export function createCursorEngine(
     const p3X = k1Rel + 1 < segLen ? smoothedX[k1Rel + 1] : p2X + (p2X - p1X)
     const p3Y = k1Rel + 1 < segLen ? smoothedY[k1Rel + 1] : p2Y + (p2Y - p1Y)
 
-    // Cardinal Catmull-Rom expressed as a time-aware cubic Hermite curve.
-    // Irregular polling intervals therefore affect tangents by duration, not
-    // by array index, eliminating timing-dependent bends and phase lag.
+    // Fritsch-Carlson / Brodlie monotone cubic Hermite (PCHIP) slopes.
+    // Preserves exact linear interpolation on collinear irregular samples
+    // while eliminating backward dips before starts and overshoots after
+    // abrupt stops or reversals.
     const previousTime = kRel > 0 ? prepared[k - 1].tMs : t0 - (t1 - t0)
     const nextTime = k1Rel + 1 < segLen ? prepared[k1 + 1].tMs : t1 + (t1 - t0)
+    const dtPrev = Math.max(1, t0 - previousTime)
     const interval = Math.max(1, t1 - t0)
-    const tangent1Scale = interval / Math.max(1, t1 - previousTime)
-    const tangent2Scale = interval / Math.max(1, nextTime - t0)
-    const tangent1X = (p2X - p0X) * tangent1Scale
-    const tangent1Y = (p2Y - p0Y) * tangent1Scale
-    const tangent2X = (p3X - p1X) * tangent2Scale
-    const tangent2Y = (p3Y - p1Y) * tangent2Scale
+    const dtNext = Math.max(1, nextTime - t1)
+    const tangent1X = monotoneSlope(p0X, p1X, p2X, dtPrev, interval) * interval
+    const tangent1Y = monotoneSlope(p0Y, p1Y, p2Y, dtPrev, interval) * interval
+    const tangent2X = monotoneSlope(p1X, p2X, p3X, interval, dtNext) * interval
+    const tangent2Y = monotoneSlope(p1Y, p2Y, p3Y, interval, dtNext) * interval
 
     const u2 = u * u
     const u3 = u2 * u

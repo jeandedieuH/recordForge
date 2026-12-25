@@ -272,10 +272,12 @@ export function CustomCursorOverlay({
                 key={`${click.startMs}-${index}`}
                 className="pointer-events-none absolute overflow-visible"
                 style={{
-                  left: click.zoomed.x - center,
-                  top: click.zoomed.y - center,
+                  left: 0,
+                  top: 0,
                   width: diameter,
                   height: diameter,
+                  transform: `translate3d(${click.zoomed.x - center}px, ${click.zoomed.y - center}px, 0)`,
+                  willChange: "transform",
                 }}
               >
                 {cursorSettings.clickFeedback === "ripple" ? (
@@ -324,15 +326,17 @@ export function CustomCursorOverlay({
       {/* Custom cursor icon — linear shutter accumulator when motion blur is active */}
       {isCursorVisible
         ? (() => {
+            const tx = posX - asset.hotspotX * (asset.width / 24) * cursorScale
+            const ty = posY - asset.hotspotY * (asset.height / 24) * cursorScale
             const sharpCursor = (
               <div
                 className="pointer-events-none absolute"
                 style={{
-                  left: posX - asset.hotspotX * (asset.width / 24) * cursorScale,
-                  top: posY - asset.hotspotY * (asset.height / 24) * cursorScale,
+                  left: 0,
+                  top: 0,
                   transform: asset.isCenterHotspot
-                    ? `translate(-50%, -50%) scale(${cursorScale})`
-                    : `scale(${cursorScale})`,
+                    ? `translate3d(${tx}px, ${ty}px, 0) translate(-50%, -50%) scale(${cursorScale})`
+                    : `translate3d(${tx}px, ${ty}px, 0) scale(${cursorScale})`,
                   transformOrigin: asset.isCenterHotspot ? "center" : "top left",
                   filter: cursorSettings.shadowEnabled
                     ? `drop-shadow(${cursorSettings.shadowOffsetX}px ${cursorSettings.shadowOffsetY}px ${cursorSettings.shadowBlur}px ${cursorSettings.shadowColor})`

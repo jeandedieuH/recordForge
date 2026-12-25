@@ -632,7 +632,7 @@ export const updateZoomSegmentCommandSchema = commandMetaSchema.extend({
   mode: zoomModeSchema.optional(),
   source: zoomSourceSchema.optional(),
   preset: zoomPresetSchema.optional(),
-  followDeadzonePercent: z.number().min(0.01).max(0.5).optional(),
+  followDeadzonePercent: z.number().min(0.01).max(0.5).nullable().optional(),
   followSmoothingAlpha: z.number().min(0.05).max(1.0).optional(),
   followSpeed: z.enum(["relaxed", "balanced", "tight"]).optional(),
   label: z.string().optional(),

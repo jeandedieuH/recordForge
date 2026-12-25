@@ -11,6 +11,13 @@ use std::collections::HashMap;
 /// declared sample rate) makes lambda = 1-(1-a)^(dt/ref) behave identically on
 /// 60 Hz and 120 Hz captures.
 const SMOOTHING_REFERENCE_INTERVAL_MS: f64 = 1000.0 / 60.0;
+/// Half-width of the symmetric window used to estimate cursor speed, making
+/// velocity resilient to single-sample USB HID polling jitter at 60–120+ Hz.
+const SPEED_WINDOW_HALF_MS: u64 = 24;
+/// Per-stage exponent for the two-stage zero-phase smoother. Cascading two
+/// bidirectional EMA passes with sqrt(2) matched rate preserves overall
+/// bandwidth while turning the impulse response Gaussian-like (1/ω⁴ roll-off).
+const SMOOTHING_STAGE_EXPONENT: f64 = std::f64::consts::SQRT_2;
 
 /// Raw cursor telemetry event. Supports both V2 (source/raw split, button
 /// events, shape hashes) and legacy V1 (x/y, clicked, button) inputs.
@@ -799,6 +806,20 @@ fn spring_step(x: f64, v: f64, target: f64, tau: f64, omega: f64, zeta: f64) -> 
     )
 }
 
+/// Weighted harmonic-mean slope (Fritsch-Butland / Brodlie) for monotone cubic
+/// Hermite interpolation. Returns 0 at local extrema so curves never overshoot
+/// stops, reversals, or click anchors.
+fn monotone_slope(p_prev: f64, p0: f64, p1: f64, dt_prev: f64, dt_curr: f64) -> f64 {
+    let m_prev = (p0 - p_prev) / dt_prev;
+    let m_curr = (p1 - p0) / dt_curr;
+    if m_prev * m_curr <= 0.0 {
+        return 0.0;
+    }
+    let w1 = 2.0 * dt_curr + dt_prev;
+    let w2 = dt_curr + 2.0 * dt_prev;
+    (w1 + w2) / (w1 / m_prev + w2 / m_curr)
+}
+
 #[derive(Debug, Clone)]
 pub struct CursorEngine {
     telemetry: CursorTelemetryFile,
@@ -965,6 +986,54 @@ impl CursorEngine {
                 }
                 current_start = i + 1;
             }
+        }
+
+        // Compute symmetric time-windowed velocity (48 ms total window) in one
+        // O(n) two-pointer pass per contiguous segment so single-sample HID
+        // jitter does not destabilize adaptive smoothing or Smart Fill activity.
+        let mut seg_start = 0usize;
+        while seg_start < count {
+            let seg_end = segment_end_index[seg_start];
+            if seg_start == seg_end {
+                prepared[seg_start].speed_px_per_sec = 0.0;
+            } else {
+                let mut lo = seg_start;
+                let mut hi = seg_start;
+                for i in seg_start..=seg_end {
+                    let t_i = prepared[i].t_ms;
+                    while lo < i
+                        && t_i.saturating_sub(prepared[lo + 1].t_ms) >= SPEED_WINDOW_HALF_MS
+                    {
+                        lo += 1;
+                    }
+                    if lo == i || t_i.saturating_sub(prepared[lo].t_ms) < SPEED_WINDOW_HALF_MS {
+                        lo = seg_start;
+                    }
+                    while hi < seg_end
+                        && prepared[hi].t_ms.saturating_sub(t_i) < SPEED_WINDOW_HALF_MS
+                    {
+                        hi += 1;
+                    }
+                    let mut eff_lo = lo;
+                    let mut eff_hi = hi;
+                    if eff_lo == eff_hi {
+                        if i > seg_start {
+                            eff_lo = i - 1;
+                        } else {
+                            eff_hi = i + 1;
+                        }
+                    }
+                    let dt = prepared[eff_hi].t_ms.saturating_sub(prepared[eff_lo].t_ms) as f64;
+                    if dt > 0.0 {
+                        let dx = prepared[eff_hi].denoised_x - prepared[eff_lo].denoised_x;
+                        let dy = prepared[eff_hi].denoised_y - prepared[eff_lo].denoised_y;
+                        prepared[i].speed_px_per_sec = (dx * dx + dy * dy).sqrt() / dt * 1000.0;
+                    } else {
+                        prepared[i].speed_px_per_sec = 0.0;
+                    }
+                }
+            }
+            seg_start = seg_end + 1;
         }
 
         let mut shape_ids = Vec::new();
@@ -1272,29 +1341,74 @@ impl CursorEngine {
         }
 
         let seg_len = seg_end - seg_start + 1;
+        let (smoothed_x, smoothed_y) = if alpha >= 1.0 {
+            let mut sx = Vec::with_capacity(seg_len);
+            let mut sy = Vec::with_capacity(seg_len);
+            for ev in &self.prepared[seg_start..=seg_end] {
+                sx.push(ev.denoised_x);
+                sy.push(ev.denoised_y);
+            }
+            (sx, sy)
+        } else {
+            let input_x: Vec<f64> = self.prepared[seg_start..=seg_end]
+                .iter()
+                .map(|ev| ev.denoised_x)
+                .collect();
+            let input_y: Vec<f64> = self.prepared[seg_start..=seg_end]
+                .iter()
+                .map(|ev| ev.denoised_y)
+                .collect();
+            let (stage1_x, stage1_y) =
+                self.run_zero_phase_pass(seg_start, seg_end, &input_x, &input_y, alpha, false);
+            self.run_zero_phase_pass(seg_start, seg_end, &stage1_x, &stage1_y, alpha, true)
+        };
+
+        let mut cache = self.smoothing_cache.borrow_mut();
+        // Evict the oldest entry first; arbitrary order here could throw away a
+        // segment the next frame still needs.
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((key, (smoothed_x, smoothed_y)));
+    }
+
+    fn run_zero_phase_pass(
+        &self,
+        seg_start: usize,
+        seg_end: usize,
+        in_x: &[f64],
+        in_y: &[f64],
+        alpha: f64,
+        pin_clicks_to_denoised: bool,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let seg_len = seg_end - seg_start + 1;
         let mut forward_x = Vec::with_capacity(seg_len);
         let mut forward_y = Vec::with_capacity(seg_len);
 
-        // Forward pass of zero-phase bidirectional smoothing. The result is
-        // computed once per segment/settings pair and reused for every frame.
-        for i in seg_start..=seg_end {
-            let ev = &self.prepared[i];
-            let x = ev.denoised_x;
-            let y = ev.denoised_y;
+        // Forward pass of zero-phase bidirectional smoothing.
+        for rel_i in 0..seg_len {
+            let abs_i = seg_start + rel_i;
+            let ev = &self.prepared[abs_i];
+            let (x, y) = if pin_clicks_to_denoised && ev.is_click_edge {
+                (ev.denoised_x, ev.denoised_y)
+            } else {
+                (in_x[rel_i], in_y[rel_i])
+            };
 
-            if i == seg_start || ev.is_click_edge || alpha >= 1.0 {
+            if rel_i == 0 || ev.is_click_edge {
                 forward_x.push(x);
                 forward_y.push(y);
             } else {
-                let prev_fx = forward_x.last().copied().unwrap_or(x);
-                let prev_fy = forward_y.last().copied().unwrap_or(y);
-                let dt = (ev.t_ms.saturating_sub(self.prepared[i - 1].t_ms) as f64).max(1.0);
+                let prev_fx = forward_x[rel_i - 1];
+                let prev_fy = forward_y[rel_i - 1];
+                let dt = (ev.t_ms.saturating_sub(self.prepared[abs_i - 1].t_ms) as f64).max(1.0);
                 let speed_factor = ev.speed_px_per_sec / self.options.adaptive_speed_ref_px_per_sec;
                 let sample_alpha = (alpha * (1.0 + speed_factor)).clamp(0.05, 1.0);
                 // Time-based rate against the fixed 60 Hz reference interval so
                 // the same preset smooths identically at any capture rate.
                 let rate = (dt / SMOOTHING_REFERENCE_INTERVAL_MS).clamp(0.1, 5.0);
-                let lambda = (1.0 - (1.0 - sample_alpha).powf(rate)).clamp(0.01, 1.0);
+                let lambda = (1.0 - (1.0 - sample_alpha).powf(rate * SMOOTHING_STAGE_EXPONENT))
+                    .clamp(0.01, 1.0);
 
                 forward_x.push(prev_fx + (x - prev_fx) * lambda);
                 forward_y.push(prev_fy + (y - prev_fy) * lambda);
@@ -1312,7 +1426,7 @@ impl CursorEngine {
             let fx = forward_x[rel_i];
             let fy = forward_y[rel_i];
 
-            if rel_i == seg_len - 1 || ev.is_click_edge || alpha >= 1.0 {
+            if rel_i == seg_len - 1 || ev.is_click_edge {
                 smoothed_x[rel_i] = fx;
                 smoothed_y[rel_i] = fy;
             } else {
@@ -1323,20 +1437,15 @@ impl CursorEngine {
                 let sample_alpha = (alpha * (1.0 + speed_factor)).clamp(0.05, 1.0);
                 // Same fixed reference interval as the forward pass.
                 let rate = (dt / SMOOTHING_REFERENCE_INTERVAL_MS).clamp(0.1, 5.0);
-                let lambda = (1.0 - (1.0 - sample_alpha).powf(rate)).clamp(0.01, 1.0);
+                let lambda = (1.0 - (1.0 - sample_alpha).powf(rate * SMOOTHING_STAGE_EXPONENT))
+                    .clamp(0.01, 1.0);
 
                 smoothed_x[rel_i] = next_bx + (fx - next_bx) * lambda;
                 smoothed_y[rel_i] = next_by + (fy - next_by) * lambda;
             }
         }
 
-        let mut cache = self.smoothing_cache.borrow_mut();
-        // Evict the oldest entry first; arbitrary order here could throw away a
-        // segment the next frame still needs.
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push((key, (smoothed_x, smoothed_y)));
+        (smoothed_x, smoothed_y)
     }
 
     fn evaluate_spline_position(
@@ -1416,9 +1525,10 @@ impl CursorEngine {
             p2_y + (p2_y - p1_y)
         };
 
-        // Cardinal Catmull-Rom expressed as a time-aware cubic Hermite curve.
-        // Irregular polling intervals affect tangents by duration rather than
-        // by array index, so sparse samples cannot pull the cursor backward.
+        // Fritsch-Carlson / Brodlie monotone cubic Hermite (PCHIP) slopes.
+        // Preserves exact linear interpolation on collinear irregular samples
+        // while eliminating backward dips before starts and overshoots after
+        // abrupt stops or reversals.
         let previous_time = if k_rel > 0 {
             self.prepared[k - 1].t_ms as f64
         } else {
@@ -1429,13 +1539,13 @@ impl CursorEngine {
         } else {
             t1 + (t1 - t0)
         };
+        let dt_prev = (t0 - previous_time).max(1.0);
         let interval = (t1 - t0).max(1.0);
-        let tangent1_scale = interval / (t1 - previous_time).max(1.0);
-        let tangent2_scale = interval / (next_time - t0).max(1.0);
-        let tangent1_x = (p2_x - p0_x) * tangent1_scale;
-        let tangent1_y = (p2_y - p0_y) * tangent1_scale;
-        let tangent2_x = (p3_x - p1_x) * tangent2_scale;
-        let tangent2_y = (p3_y - p1_y) * tangent2_scale;
+        let dt_next = (next_time - t1).max(1.0);
+        let tangent1_x = monotone_slope(p0_x, p1_x, p2_x, dt_prev, interval) * interval;
+        let tangent1_y = monotone_slope(p0_y, p1_y, p2_y, dt_prev, interval) * interval;
+        let tangent2_x = monotone_slope(p1_x, p2_x, p3_x, interval, dt_next) * interval;
+        let tangent2_y = monotone_slope(p1_y, p2_y, p3_y, interval, dt_next) * interval;
 
         let u2 = u * u;
         let u3 = u2 * u;
@@ -2250,9 +2360,11 @@ mod tests {
             ..Default::default()
         };
 
-        // At t = 100ms when mouse reaches 100.0 and stops, the zero-phase position should be close to 100.0
+        // At t = 100ms when mouse reaches 100.0 and stops, the two-stage
+        // Gaussian-like zero-phase smoother softens the corner smoothly (~83.4)
+        // while keeping the midpoint centered.
         let at_stop = engine.evaluate(100.0, &settings);
-        assert!(at_stop.source_x > 85.0);
+        assert!(at_stop.source_x > 80.0);
 
         // At t = 50ms midpoint, position should be centered ~50.0
         let at_mid = engine.evaluate(50.0, &settings);
@@ -3151,5 +3263,104 @@ mod tests {
     #[test]
     fn default_cursor_stroke_width_is_one_px() {
         assert_eq!(CursorSettings::default().stroke_width, 1.0);
+    }
+
+    #[test]
+    fn monotone_hermite_eliminates_overshoot_at_starts_and_stops() {
+        let telemetry = make_telemetry(vec![
+            CursorEvent {
+                t_ms: 0,
+                x: 100.0,
+                y: 200.0,
+                visible: true,
+                ..Default::default()
+            },
+            CursorEvent {
+                t_ms: 100,
+                x: 100.0,
+                y: 200.0,
+                visible: true,
+                ..Default::default()
+            },
+            CursorEvent {
+                t_ms: 200,
+                x: 500.0,
+                y: 200.0,
+                visible: true,
+                ..Default::default()
+            },
+            CursorEvent {
+                t_ms: 300,
+                x: 500.0,
+                y: 200.0,
+                visible: true,
+                ..Default::default()
+            },
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let settings = CursorSettings {
+            smooth_movement: false,
+            ..Default::default()
+        };
+        for t in 0..=300 {
+            let x = engine.evaluate(t as f64, &settings).source_x;
+            assert!(x >= 100.0 - 1e-9, "backward dip at t={t}: {x}");
+            assert!(x <= 500.0 + 1e-9, "overshoot at t={t}: {x}");
+        }
+    }
+
+    #[test]
+    fn windowed_velocity_dampens_jitter_and_matches_across_sample_rates() {
+        let jitter_events: Vec<CursorEvent> = (0..=20)
+            .map(|i| CursorEvent {
+                t_ms: i * 8,
+                x: if i == 10 { 502.0 } else { 500.0 },
+                y: 300.0,
+                visible: true,
+                ..Default::default()
+            })
+            .collect();
+        let jitter_engine = CursorEngine::new(
+            make_telemetry(jitter_events),
+            CursorEngineOptions {
+                jitter_threshold_px: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            jitter_engine
+                .evaluate(80.0, &CursorSettings::default())
+                .velocity_px_per_sec
+                < 10.0
+        );
+
+        let build_linear = |step_ms: u64, rate_hz: f64| {
+            let mut t_ms = 0u64;
+            let mut events = Vec::new();
+            while t_ms <= 500 {
+                events.push(CursorEvent {
+                    t_ms,
+                    x: t_ms as f64, // 1000 px/s
+                    y: 200.0,
+                    visible: true,
+                    ..Default::default()
+                });
+                t_ms += step_ms;
+            }
+            let mut telemetry = make_telemetry(events);
+            telemetry.sample_rate_hz = rate_hz;
+            CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap()
+        };
+        let eng_60 = build_linear(16, 60.0);
+        let eng_120 = build_linear(8, 120.0);
+        let v60 = eng_60
+            .evaluate(250.0, &CursorSettings::default())
+            .velocity_px_per_sec;
+        let v120 = eng_120
+            .evaluate(250.0, &CursorSettings::default())
+            .velocity_px_per_sec;
+        assert!((v60 - 1000.0).abs() < 5.0, "v60={v60}");
+        assert!((v120 - 1000.0).abs() < 5.0, "v120={v120}");
     }
 }

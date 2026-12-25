@@ -1,7 +1,12 @@
 import { useState } from "react"
 import type { ManualZoomSegment, ZoomEasing } from "@recordforge/contracts"
 import type { FollowSpeed } from "@recordforge/cursor-core"
-import { zoomSegmentBadges, zoomTargetForCursorPoint } from "@recordforge/cursor-core"
+import {
+  hasCustomFollowDeadzone,
+  resolveFollowDeadzoneRatio,
+  zoomSegmentBadges,
+  zoomTargetForCursorPoint,
+} from "@recordforge/cursor-core"
 import {
   createDeleteZoomSegmentCommand,
   createSplitZoomSegmentCommand,
@@ -261,30 +266,70 @@ export function ZoomSegmentInspector({ segment, onClear }: ZoomSegmentInspectorP
             </div>
 
             {isFollowMode ? (
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] text-subtle-foreground">Follow speed</span>
-                <ToggleGroup
-                  type="single"
-                  aria-label="Follow speed"
-                  value={segment.followSpeed ?? "balanced"}
-                  disabled={segment.locked}
-                  onValueChange={(value) => {
-                    if (!value) return
-                    handleUpdate({ followSpeed: value as FollowSpeed })
-                  }}
-                  className="flex w-full rounded-md border border-border"
-                >
-                  {FOLLOW_SPEED_OPTIONS.map((option) => (
-                    <ToggleGroupItem
-                      key={option.value}
-                      value={option.value}
-                      className="h-7 flex-1 px-2 text-[11px]"
-                    >
-                      {option.label}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-              </div>
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[11px] text-subtle-foreground">Follow speed</span>
+                  <ToggleGroup
+                    type="single"
+                    aria-label="Follow speed"
+                    value={segment.followSpeed ?? "balanced"}
+                    disabled={segment.locked}
+                    onValueChange={(value) => {
+                      if (!value) return
+                      handleUpdate({ followSpeed: value as FollowSpeed, followDeadzonePercent: null })
+                    }}
+                    className="flex w-full rounded-md border border-border"
+                  >
+                    {FOLLOW_SPEED_OPTIONS.map((option) => (
+                      <ToggleGroupItem
+                        key={option.value}
+                        value={option.value}
+                        className="h-7 flex-1 px-2 text-[11px]"
+                      >
+                        {option.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-subtle-foreground">
+                    <span>Steady zone</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono tabular-nums text-foreground">
+                        {Math.round(resolveFollowDeadzoneRatio(segment) * 100)}%
+                      </span>
+                      {hasCustomFollowDeadzone(segment) ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={segment.locked}
+                          onClick={() => handleUpdate({ followDeadzonePercent: null })}
+                          className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                        >
+                          Reset
+                        </Button>
+                      ) : (
+                        <span className="text-[10px] text-muted-foreground">Auto</span>
+                      )}
+                    </div>
+                  </div>
+                  <DebouncedSlider
+                    value={[Math.round(resolveFollowDeadzoneRatio(segment) * 100)]}
+                    min={5}
+                    max={40}
+                    step={1}
+                    disabled={segment.locked}
+                    onValueCommit={([val]) =>
+                      handleUpdate({ followDeadzonePercent: (val ?? 22) / 100 })
+                    }
+                    aria-label="Follow steady zone"
+                  />
+                  <p className="text-[10px] leading-relaxed text-muted-foreground">
+                    Camera stays locked until the cursor moves past this central zone.
+                  </p>
+                </div>
+              </>
             ) : null}
           </>
         )}

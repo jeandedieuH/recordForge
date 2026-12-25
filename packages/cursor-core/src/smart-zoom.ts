@@ -675,8 +675,6 @@ export function generateSmartZoomSuggestions(
       mode,
       source: cluster.source,
       preset: cluster.preset,
-      followDeadzonePercent: 0.08,
-      followSmoothingAlpha: 0.25,
       followSpeed: profile.followSpeed,
     }
   })

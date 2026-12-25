@@ -91,10 +91,93 @@ export const ZOOM_PRESETS: Record<ZoomPreset, ZoomPresetDefinition> = {
 
 /**
  * Critically damped camera smooth time per follow speed, in seconds. Lower
- * values track the cursor faster; "relaxed" intentionally lags quick moves.
+ * values track the cursor faster; "relaxed" intentionally glides calmly.
  */
 export const FOLLOW_SPEED_SMOOTH_TIME_S: Record<FollowSpeed, number> = {
-  relaxed: 0.45,
-  balanced: 0.3,
-  tight: 0.18,
+  relaxed: 0.55,
+  balanced: 0.38,
+  tight: 0.24,
+}
+
+/**
+ * Half-width/half-height of the central steady comfort zone per follow speed,
+ * as a fraction of the active crop dimensions (e.g. 0.22 = central 44% stays
+ * rock-steady while the user works locally).
+ */
+export const FOLLOW_SPEED_DEADZONE_RATIO: Record<FollowSpeed, number> = {
+  relaxed: 0.28,
+  balanced: 0.22,
+  tight: 0.15,
+}
+
+/**
+ * Duration (ms) a cursor must stay outside the steady comfort zone before the
+ * follow camera unlocks and glides to re-frame (rejects brief accidental flicks).
+ */
+export const FOLLOW_SPEED_CONFIRM_MS: Record<FollowSpeed, number> = {
+  relaxed: 140,
+  balanced: 100,
+  tight: 60,
+}
+
+/**
+ * Resolve the effective follow speed for a zoom segment.
+ */
+export function resolveFollowSpeedForSegment(segment: {
+  followSpeed?: FollowSpeed
+  preset?: ZoomPreset
+}): FollowSpeed {
+  return (
+    segment.followSpeed ?? (segment.preset ? ZOOM_PRESETS[segment.preset].followSpeed : undefined) ?? "balanced"
+  )
+}
+
+/**
+ * Detects legacy auto-generated segments that stamped the old 8% deadzone and
+ * 0.25 smoothing alpha verbatim so they automatically inherit the calmer
+ * steady zone paired with their followSpeed.
+ */
+export function isLegacyAutoFollowDefaults(segment: {
+  followDeadzonePercent?: number
+  followSmoothingAlpha?: number
+  followSpeed?: FollowSpeed
+}): boolean {
+  return (
+    segment.followSpeed !== undefined &&
+    segment.followDeadzonePercent !== undefined &&
+    Math.abs(segment.followDeadzonePercent - 0.08) < 1e-6 &&
+    segment.followSmoothingAlpha !== undefined &&
+    Math.abs(segment.followSmoothingAlpha - 0.25) < 1e-6
+  )
+}
+
+/**
+ * True when the segment specifies a user-authored steady-zone override rather
+ * than inheriting its follow speed preset or legacy auto defaults.
+ */
+export function hasCustomFollowDeadzone(segment: {
+  followDeadzonePercent?: number
+  followSmoothingAlpha?: number
+  followSpeed?: FollowSpeed
+}): boolean {
+  return (
+    segment.followDeadzonePercent !== undefined &&
+    Number.isFinite(segment.followDeadzonePercent) &&
+    !isLegacyAutoFollowDefaults(segment)
+  )
+}
+
+/**
+ * Resolve the steady comfort zone ratio for a follow-cursor zoom segment.
+ */
+export function resolveFollowDeadzoneRatio(segment: {
+  followDeadzonePercent?: number
+  followSmoothingAlpha?: number
+  followSpeed?: FollowSpeed
+  preset?: ZoomPreset
+}): number {
+  if (hasCustomFollowDeadzone(segment) && segment.followDeadzonePercent !== undefined) {
+    return Math.min(0.42, Math.max(0, segment.followDeadzonePercent))
+  }
+  return FOLLOW_SPEED_DEADZONE_RATIO[resolveFollowSpeedForSegment(segment)]
 }

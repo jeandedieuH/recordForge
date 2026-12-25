@@ -140,6 +140,7 @@ export const defaultCursorSettings: CursorSettings = cursorSettingsSchema.parse(
 export const recommendedCursorSettings: CursorSettings = {
   ...defaultCursorSettings,
   sizeModel: "dpi",
+  smoothFactor: 0.18,
   fillColor: "#ffffff",
   strokeColor: "#111111",
   strokeWidth: 1.0,

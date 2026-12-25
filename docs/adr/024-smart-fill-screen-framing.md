@@ -86,8 +86,11 @@ screenFraming?: {
 
 - Eligibility, stage oracle (`fitSlot`, `fillSlot`, `cameraVisible`,
   `hiddenFraction`), auto/on/off progress.
-- Deterministic 120 Hz follow-camera simulation: dead zone, 120 ms velocity
-  look-ahead, critically damped pan (`SCREEN_FRAMING_SMOOTH_TIME_S = 0.3`),
+- Deterministic 120 Hz follow-camera simulation: aspect-aware comfort zone
+  (`SCREEN_FRAMING_DEADZONE_RATIO = 0.2`), zero-phase pre-filtered two-state
+  hysteresis director (`SCREEN_FRAMING_CONFIRM_MS = 100`), critically damped
+  pan (`SCREEN_FRAMING_SMOOTH_TIME_S = 0.38`) with progressive urgency near the
+  safe margin,
   adaptive zoom `1..intensity` (relaxed after 1.75 s idle, tightened while the
   cursor moves faster than `0.08` source short edges/s, clicks/presses, or
   optional typing times), a **containment guarantee** (the cursor stays inside a

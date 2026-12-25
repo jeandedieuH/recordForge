@@ -1050,6 +1050,49 @@ describe("screen framing canvas contract", () => {
     expect(pose?.source.x).toBeCloseTo(0.3, 6)
     expect(evaluateScreenFramingWindow({ keyframes: [] }, 150)).toBeNull()
   })
+
+  it("keeps Smart Fill calm against subtle fidgets and single-sample micro-jitter", () => {
+    const events: ReturnType<typeof telemetryEvent>[] = []
+    for (let t = 0; t <= 4_000; t += 16) {
+      // ±50 px oscillation inside the comfort box (607 * 0.20 = 121 px).
+      const x = 960 + Math.sin(t / 150) * 50
+      events.push(telemetryEvent(t, x, 540))
+    }
+    const telemetry = makeTelemetry(events)
+    const state = makeState({ durationMs: 4_000 })
+    const plan = buildScreenFramingPlan({
+      state,
+      sourceSize: SOURCE_16_9,
+      cursorEngine: createCursorEngine(telemetry),
+      durationMs: 4_000,
+    })
+    const first = evaluateScreenFramingAt(plan.windows, 0)!
+    const firstCenterX = first.source.x + first.source.width / 2
+    for (let t = 0; t <= 4_000; t += 50) {
+      const pose = evaluateScreenFramingAt(plan.windows, t)!
+      // Compare crop center so adaptive zoom breathing doesn't masquerade as pan drift.
+      const centerX = pose.source.x + pose.source.width / 2
+      expect(Math.abs(centerX - firstCenterX)).toBeLessThan(1e-4)
+    }
+
+    // Single-sample 1 px bump at 120 Hz must not tighten the adaptive zoom.
+    const jitterEvents: ReturnType<typeof telemetryEvent>[] = []
+    for (let t = 0; t <= 4_000; t += 8) {
+      jitterEvents.push(telemetryEvent(t, t === 1_000 ? 961 : 960, 540))
+    }
+    const jitterTelemetry = { ...makeTelemetry(jitterEvents), sampleRateHz: 120 }
+    const jitterPlan = buildScreenFramingPlan({
+      state,
+      sourceSize: SOURCE_16_9,
+      cursorEngine: createCursorEngine(jitterTelemetry),
+      durationMs: 4_000,
+    })
+    const coverWidth = coverCropSize(SOURCE_16_9, 9 / 16).width / 1920
+    expect(evaluateScreenFramingAt(jitterPlan.windows, 1_500)!.source.width).toBeCloseTo(
+      coverWidth,
+      3,
+    )
+  })
 })
 
 // Keep the epsilon export referenced so the threshold is documented in tests.

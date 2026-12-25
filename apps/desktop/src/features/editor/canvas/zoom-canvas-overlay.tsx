@@ -3,6 +3,7 @@ import type { LoupeSettings, ManualZoomSegment, ZoomTarget } from "@recordforge/
 import {
   canonicalizeZoomTarget,
   clampZoomTarget,
+  resolveFollowDeadzoneRatio,
   zoomTargetForCursorPoint,
 } from "@recordforge/cursor-core"
 import { Badge, Button, IconButton, ToggleGroup, ToggleGroupItem, cn } from "@recordforge/ui"
@@ -377,12 +378,22 @@ export function ZoomCanvasOverlay({
         {/* In follow mode the camera tracks the cursor, so the frame only
             describes where tracking starts. */}
         {isFollowMode ? (
-          <Badge
-            variant="outline"
-            className="pointer-events-none absolute left-2 top-2 z-40 bg-background/80 text-[9px] font-semibold"
-          >
-            Starting framing
-          </Badge>
+          <>
+            <Badge
+              variant="outline"
+              className="pointer-events-none absolute left-2 top-2 z-40 bg-background/80 text-[9px] font-semibold"
+            >
+              Starting framing
+            </Badge>
+            <div
+              aria-hidden
+              className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed border-primary/40"
+              style={{
+                width: `${Math.min(100, resolveFollowDeadzoneRatio(segment) * 200)}%`,
+                height: `${Math.min(100, resolveFollowDeadzoneRatio(segment) * 200)}%`,
+              }}
+            />
+          </>
         ) : null}
 
         {/* Rule of Thirds Guides */}

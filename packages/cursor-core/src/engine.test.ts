@@ -324,9 +324,11 @@ describe("cursor engine", () => {
     const engine = createCursorEngine(motionTelemetry)
     const settings = { ...defaultCursorSettings, smoothMovement: true, smoothFactor: 0.25 }
 
-    // At t = 100ms when mouse reaches 100.0 and stops, zero-phase smoothing is responsive
+    // At t = 100ms when mouse reaches 100.0 and stops, the two-stage
+    // Gaussian-like zero-phase smoother softens the corner smoothly (~83.4)
+    // while keeping the midpoint centered.
     const atStop = engine.evaluate(100, settings)
-    expect(atStop.sourceX).toBeGreaterThan(85)
+    expect(atStop.sourceX).toBeGreaterThan(80)
 
     // At t = 50ms midpoint, position should be centered ~50.0
     const atMid = engine.evaluate(50, settings)
@@ -729,5 +731,64 @@ describe("cursor engine", () => {
     expect(frame.clickScale).toBeLessThan(1.0)
     expect(frame.sourceX).toBe(350)
     expect(frame.sourceY).toBe(200)
+  })
+
+  it("uses monotone Hermite interpolation without dips or overshoot", () => {
+    const stepTelemetry = normalizeCursorTelemetry({
+      recordingId: "monotone-step",
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      sampleRateHz: 60,
+      events: [
+        v2Event(0, 100, 200, "none"),
+        v2Event(100, 100, 200, "none"),
+        v2Event(200, 500, 200, "none"),
+        v2Event(300, 500, 200, "none"),
+      ],
+    })
+    const engine = createCursorEngine(stepTelemetry)
+    const settings = { ...defaultCursorSettings, smoothMovement: false }
+    for (let t = 0; t <= 300; t += 2) {
+      const x = engine.evaluate(t, settings).sourceX
+      expect(x).toBeGreaterThanOrEqual(100 - 1e-9)
+      expect(x).toBeLessThanOrEqual(500 + 1e-9)
+    }
+  })
+
+  it("computes jitter-resistant windowed velocity consistently at 60 Hz and 120 Hz", () => {
+    const jitterEvents = Array.from({ length: 21 }, (_, i) =>
+      v2Event(i * 8, i === 10 ? 502 : 500, 300, "none"),
+    )
+    const jitterEngine = createCursorEngine(
+      normalizeCursorTelemetry({
+        recordingId: "jitter-speed",
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        sampleRateHz: 120,
+        events: jitterEvents,
+      }),
+      { jitterThresholdPx: 0 },
+    )
+    expect(jitterEngine.evaluate(80, defaultCursorSettings).velocityPxPerSec).toBeLessThan(10)
+
+    const buildLinear = (stepMs: number, sampleRateHz: number) => {
+      const events = []
+      for (let t = 0; t <= 500; t += stepMs) {
+        events.push(v2Event(t, t, 200, "none")) // 1000 px/s
+      }
+      return createCursorEngine(
+        normalizeCursorTelemetry({
+          recordingId: `linear-${sampleRateHz}`,
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sampleRateHz,
+          events,
+        }),
+      )
+    }
+    const v60 = buildLinear(16, 60).evaluate(250, defaultCursorSettings).velocityPxPerSec
+    const v120 = buildLinear(8, 120).evaluate(250, defaultCursorSettings).velocityPxPerSec
+    expect(Math.abs(v60 - 1000)).toBeLessThan(5)
+    expect(Math.abs(v120 - 1000)).toBeLessThan(5)
   })
 })

@@ -4379,7 +4379,10 @@ function applyUpdateZoomSegment(
     source:
       command.source ?? (hasManualEdit && current.source !== "manual" ? "manual" : current.source),
     preset: command.preset ?? (hasManualEdit ? "manual-only" : current.preset),
-    followDeadzonePercent: command.followDeadzonePercent ?? current.followDeadzonePercent,
+    followDeadzonePercent:
+      command.followDeadzonePercent === null
+        ? undefined
+        : (command.followDeadzonePercent ?? current.followDeadzonePercent),
     followSmoothingAlpha: command.followSmoothingAlpha ?? current.followSmoothingAlpha,
     followSpeed: command.followSpeed ?? current.followSpeed,
     label: command.label ?? current.label,
@@ -5207,7 +5210,7 @@ export function createUpdateZoomSegmentCommand(
     mode?: ManualZoomSegment["mode"]
     source?: ManualZoomSegment["source"]
     preset?: ManualZoomSegment["preset"]
-    followDeadzonePercent?: number
+    followDeadzonePercent?: number | null
     followSmoothingAlpha?: number
     followSpeed?: ManualZoomSegment["followSpeed"]
     label?: string

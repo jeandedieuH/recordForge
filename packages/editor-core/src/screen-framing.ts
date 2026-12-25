@@ -12,6 +12,17 @@ import {
   timelineToCursorSourceTime,
   type CursorEngine,
 } from "@recordforge/cursor-core"
+import {
+  FOLLOW_CAMERA_CALM_SPEED_RATIO,
+  FOLLOW_CAMERA_CLICK_UNLOCK_RATIO,
+  FOLLOW_CAMERA_DECISIVE_RATIO,
+  FOLLOW_CAMERA_PREFILTER_TAU_MS,
+  FOLLOW_CAMERA_SETTLE_DWELL_MS,
+  FOLLOW_CAMERA_SETTLE_RATIO,
+  FOLLOW_CAMERA_URGENCY_MIN_SMOOTH_S,
+  FOLLOW_CAMERA_URGENCY_START,
+  prefilterCursorPath,
+} from "./follow-camera"
 import { getTotalDuration } from "@recordforge/domain"
 import {
   cameraFrameRadius,
@@ -101,16 +112,18 @@ export interface ResolvedScreenFraming {
 
 /** Aspect mismatch threshold (relative) for "the fitted screen would letterbox". */
 export const SCREEN_FRAMING_ASPECT_TOLERANCE = 0.005
-/** Camera-pan critical-damping smooth time, matching smart zoom's "balanced" speed. */
-export const SCREEN_FRAMING_SMOOTH_TIME_S = 0.3
+/** Camera-pan critical-damping smooth time, matching smart zoom's calm "balanced" speed. */
+export const SCREEN_FRAMING_SMOOTH_TIME_S = 0.38
 /** Critically damped smooth time for the adaptive zoom factor. */
 export const SCREEN_FRAMING_ZOOM_SMOOTH_TIME_S = 0.35
 /** Camera aims where the cursor will be this far ahead (velocity look-ahead). */
 export const SCREEN_FRAMING_LOOKAHEAD_MS = 120
 /** Per-axis inset the cursor must stay inside while following. */
 export const SCREEN_FRAMING_SAFE_MARGIN_RATIO = 0.15
-/** Deadzone radius as a fraction of the crop's short side. */
-export const SCREEN_FRAMING_DEADZONE_RATIO = 0.08
+/** Half-width/half-height of the steady comfort box as a fraction of crop size. */
+export const SCREEN_FRAMING_DEADZONE_RATIO = 0.2
+/** Duration (ms) a cursor must stay outside the comfort box before panning starts. */
+export const SCREEN_FRAMING_CONFIRM_MS = 100
 /** Idle time before the zoom relaxes back to the cover-minimum view. */
 export const SCREEN_FRAMING_IDLE_RELAX_MS = 1_750
 /** Cursor movement speed (source short edges per second) that counts as active. */
@@ -554,13 +567,17 @@ interface RawFramingSample {
 interface FollowState {
   centerX: number
   centerY: number
+  desiredX: number
+  desiredY: number
   velocityX: number
   velocityY: number
   zoom: number
   zoomVelocity: number
   lastActiveMs: number
-  lookAheadX: number | null
-  lookAheadY: number | null
+  mode: "locked" | "tracking"
+  calmSteps: number
+  prevRawX: number | null
+  prevRawY: number | null
   initialized: boolean
 }
 
@@ -568,13 +585,17 @@ function createFollowState(): FollowState {
   return {
     centerX: 0,
     centerY: 0,
+    desiredX: 0,
+    desiredY: 0,
     velocityX: 0,
     velocityY: 0,
     zoom: 1,
     zoomVelocity: 0,
     lastActiveMs: Number.NEGATIVE_INFINITY,
-    lookAheadX: null,
-    lookAheadY: null,
+    mode: "locked",
+    calmSteps: 0,
+    prevRawX: null,
+    prevRawY: null,
     initialized: false,
   }
 }
@@ -618,39 +639,65 @@ function clampCenterToSource(
   }
 }
 
+function clampCenterValues(
+  x: number,
+  y: number,
+  sourceSize: ScreenSourceSize,
+  cropWidth: number,
+  cropHeight: number,
+): { x: number; y: number } {
+  const halfWidth = cropWidth / 2
+  const halfHeight = cropHeight / 2
+  return {
+    x: clamp(x, halfWidth, Math.max(halfWidth, sourceSize.width - halfWidth)),
+    y: clamp(y, halfHeight, Math.max(halfHeight, sourceSize.height - halfHeight)),
+  }
+}
+
 function stepFollowState(input: {
   state: FollowState
   timeMs: number
   now: CursorSample | null
-  ahead: CursorSample | null
+  filteredPoint: { x: number; y: number } | null
+  filteredPoints: ReadonlyArray<{ x: number; y: number } | null>
+  filteredIndex: number
+  filteredSpeedPxPerSec: number
   progress: number
   intensity: number
   baseCrop: { width: number; height: number }
   sourceSize: ScreenSourceSize
   typingTimesMs: readonly number[] | undefined
 }): { centerX: number; centerY: number; cropWidth: number; cropHeight: number } {
-  const { state, timeMs, now, ahead, progress, intensity, baseCrop, sourceSize, typingTimesMs } =
-    input
+  const {
+    state,
+    timeMs,
+    now,
+    filteredPoint,
+    filteredPoints,
+    filteredIndex,
+    filteredSpeedPxPerSec,
+    progress,
+    intensity,
+    baseCrop,
+    sourceSize,
+    typingTimesMs,
+  } = input
   const dtS = SCREEN_FRAMING_SUBSTEP_MS / 1000
-
-  // Look-ahead target and last known cursor position.
-  if (ahead) {
-    state.lookAheadX = ahead.x
-    state.lookAheadY = ahead.y
-  }
 
   if (!state.initialized) {
     state.initialized = true
     if (now) {
       state.centerX = now.x
       state.centerY = now.y
-      state.lookAheadX = now.x
-      state.lookAheadY = now.y
+      state.prevRawX = now.x
+      state.prevRawY = now.y
     } else {
       state.centerX = sourceSize.width / 2
       state.centerY = sourceSize.height / 2
     }
     clampCenterToSource(state, sourceSize, baseCrop.width, baseCrop.height)
+    state.desiredX = state.centerX
+    state.desiredY = state.centerY
   }
 
   // Activity: cursor moving fast enough, a click/press, or recent typing. The
@@ -686,49 +733,163 @@ function stepFollowState(input: {
 
   const cropWidth = baseCrop.width / state.zoom
   const cropHeight = baseCrop.height / state.zoom
+  const bufferPx = SCREEN_FRAMING_KEYFRAME_TOLERANCE_PX * 2.5
+  const maxOffsetX = Math.max(0, (0.5 - SCREEN_FRAMING_SAFE_MARGIN_RATIO) * cropWidth - bufferPx)
+  const maxOffsetY = Math.max(0, (0.5 - SCREEN_FRAMING_SAFE_MARGIN_RATIO) * cropHeight - bufferPx)
 
-  // Critically damped pan toward the look-ahead point with a deadzone.
-  if (state.lookAheadX !== null && state.lookAheadY !== null) {
-    const deadzone = SCREEN_FRAMING_DEADZONE_RATIO * Math.min(cropWidth, cropHeight)
-    const offsetX = state.lookAheadX - state.centerX
-    const offsetY = state.lookAheadY - state.centerY
-    const distance = Math.hypot(offsetX, offsetY)
-    let targetX = state.centerX
-    let targetY = state.centerY
-    if (distance > deadzone) {
-      const pull = 1 - deadzone / distance
-      targetX = state.centerX + offsetX * pull
-      targetY = state.centerY + offsetY * pull
+  // Aspect-aware comfort box & two-state hysteresis director (locked <-> tracking).
+  const comfortRx = Math.max(1e-6, SCREEN_FRAMING_DEADZONE_RATIO * cropWidth)
+  const comfortRy = Math.max(1e-6, SCREEN_FRAMING_DEADZONE_RATIO * cropHeight)
+  const comfortDistance = (px: number, py: number, cx: number, cy: number) =>
+    Math.hypot((px - cx) / comfortRx, (py - cy) / comfortRy)
+  const confirmSteps = Math.max(0, Math.round(SCREEN_FRAMING_CONFIRM_MS / SCREEN_FRAMING_SUBSTEP_MS))
+  const settleSteps = Math.max(
+    1,
+    Math.round(FOLLOW_CAMERA_SETTLE_DWELL_MS / SCREEN_FRAMING_SUBSTEP_MS),
+  )
+  const calmSpeedPxPerSec = FOLLOW_CAMERA_CALM_SPEED_RATIO * Math.min(cropWidth, cropHeight)
+
+  if (filteredPoint) {
+    if (state.mode === "locked") {
+      const d = comfortDistance(filteredPoint.x, filteredPoint.y, state.desiredX, state.desiredY)
+      const outsideSafeMargin =
+        now !== null &&
+        (Math.abs(now.x - state.centerX) > maxOffsetX ||
+          Math.abs(now.y - state.centerY) > maxOffsetY)
+      const decisive = d > FOLLOW_CAMERA_DECISIVE_RATIO || outsideSafeMargin
+      const offCoreClick = now !== null && now.clicking && d > FOLLOW_CAMERA_CLICK_UNLOCK_RATIO
+
+      let sustained = false
+      if (!decisive && !offCoreClick && d > 1.0) {
+        const available = filteredPoints.length - 1 - filteredIndex
+        const enoughWindow =
+          confirmSteps === 0 ||
+          available >= confirmSteps ||
+          available >= Math.ceil(confirmSteps * 0.5) ||
+          d > 1.15
+        if (enoughWindow) {
+          sustained = true
+          const lookEnd = Math.min(filteredPoints.length - 1, filteredIndex + confirmSteps)
+          for (let k = filteredIndex; k <= lookEnd; k++) {
+            const future = filteredPoints[k]
+            if (!future || comfortDistance(future.x, future.y, state.desiredX, state.desiredY) <= 1.0) {
+              sustained = false
+              break
+            }
+          }
+        }
+      }
+
+      if (decisive || offCoreClick || sustained) {
+        state.mode = "tracking"
+        state.calmSteps = 0
+        const clamped = clampCenterValues(
+          filteredPoint.x,
+          filteredPoint.y,
+          sourceSize,
+          cropWidth,
+          cropHeight,
+        )
+        state.desiredX = clamped.x
+        state.desiredY = clamped.y
+      }
+    } else {
+      const clamped = clampCenterValues(
+        filteredPoint.x,
+        filteredPoint.y,
+        sourceSize,
+        cropWidth,
+        cropHeight,
+      )
+      state.desiredX = clamped.x
+      state.desiredY = clamped.y
+      const dTarget = comfortDistance(clamped.x, clamped.y, state.centerX, state.centerY)
+      if (filteredSpeedPxPerSec <= calmSpeedPxPerSec && dTarget <= FOLLOW_CAMERA_SETTLE_RATIO) {
+        state.calmSteps += 1
+        if (state.calmSteps >= settleSteps) {
+          state.mode = "locked"
+          state.calmSteps = 0
+        }
+      } else {
+        state.calmSteps = 0
+      }
     }
-    const omegaPan = 2 / SCREEN_FRAMING_SMOOTH_TIME_S
-    const dampPan =
-      1 / (1 + omegaPan * dtS + 0.48 * (omegaPan * dtS) ** 2 + 0.235 * (omegaPan * dtS) ** 3)
-    const nextX = smoothDampAxis(state.centerX, targetX, state.velocityX, omegaPan, dtS, dampPan)
-    state.centerX = nextX.value
-    state.velocityX = nextX.velocity
-    const nextY = smoothDampAxis(state.centerY, targetY, state.velocityY, omegaPan, dtS, dampPan)
-    state.centerY = nextY.value
-    state.velocityY = nextY.velocity
   }
 
-  // Containment guarantee: the cursor stays inside the safe inner zone
-  // whenever the crop has room to move; near a source edge the edge wins. The
-  // clamp reserves the keyframe simplification tolerance as a safety buffer so
-  // the linearly-interpolated emitted path also keeps the cursor inside.
+  // Keep desired center within the legal source bounds as adaptive zoom changes.
+  const clampedDesired = clampCenterValues(
+    state.desiredX,
+    state.desiredY,
+    sourceSize,
+    cropWidth,
+    cropHeight,
+  )
+  state.desiredX = clampedDesired.x
+  state.desiredY = clampedDesired.y
+
+  // Progressive urgency SmoothDamp pan.
+  const edgeRatio = now
+    ? Math.max(
+        maxOffsetX > 0 ? Math.abs(now.x - state.centerX) / maxOffsetX : 0,
+        maxOffsetY > 0 ? Math.abs(now.y - state.centerY) / maxOffsetY : 0,
+      )
+    : 0
+  let effSmoothTimeS = SCREEN_FRAMING_SMOOTH_TIME_S
+  if (edgeRatio > FOLLOW_CAMERA_URGENCY_START) {
+    const u = clamp01(
+      (edgeRatio - FOLLOW_CAMERA_URGENCY_START) / (1 - FOLLOW_CAMERA_URGENCY_START),
+    )
+    const blend = u * u * (3 - 2 * u)
+    const urgentTarget = Math.min(SCREEN_FRAMING_SMOOTH_TIME_S, FOLLOW_CAMERA_URGENCY_MIN_SMOOTH_S)
+    effSmoothTimeS =
+      SCREEN_FRAMING_SMOOTH_TIME_S + (urgentTarget - SCREEN_FRAMING_SMOOTH_TIME_S) * blend
+  }
+
+  const omegaPan = 2 / effSmoothTimeS
+  const dampPan =
+    1 / (1 + omegaPan * dtS + 0.48 * (omegaPan * dtS) ** 2 + 0.235 * (omegaPan * dtS) ** 3)
+  const nextX = smoothDampAxis(state.centerX, state.desiredX, state.velocityX, omegaPan, dtS, dampPan)
+  state.centerX = nextX.value
+  state.velocityX = nextX.velocity
+  const nextY = smoothDampAxis(state.centerY, state.desiredY, state.velocityY, omegaPan, dtS, dampPan)
+  state.centerY = nextY.value
+  state.velocityY = nextY.velocity
+
+  if (
+    state.mode === "locked" &&
+    Math.hypot(state.centerX - state.desiredX, state.centerY - state.desiredY) < 0.15 &&
+    Math.hypot(state.velocityX, state.velocityY) < 2.0
+  ) {
+    state.centerX = state.desiredX
+    state.centerY = state.desiredY
+    state.velocityX = 0
+    state.velocityY = 0
+  }
+
+  // Velocity-preserving safe-margin containment guarantee.
   if (now) {
-    const bufferPx = SCREEN_FRAMING_KEYFRAME_TOLERANCE_PX * 2.5
-    const maxOffsetX = Math.max(0, (0.5 - SCREEN_FRAMING_SAFE_MARGIN_RATIO) * cropWidth - bufferPx)
-    const maxOffsetY = Math.max(0, (0.5 - SCREEN_FRAMING_SAFE_MARGIN_RATIO) * cropHeight - bufferPx)
-    const clampedX = clamp(state.centerX, now.x - maxOffsetX, now.x + maxOffsetX)
-    if (clampedX !== state.centerX) {
-      state.centerX = clampedX
-      state.velocityX = 0
+    const rawVx = state.prevRawX !== null ? (now.x - state.prevRawX) / dtS : 0
+    const rawVy = state.prevRawY !== null ? (now.y - state.prevRawY) / dtS : 0
+    const minX = now.x - maxOffsetX
+    const maxX = now.x + maxOffsetX
+    if (state.centerX < minX) {
+      state.centerX = minX
+      state.velocityX = Math.max(state.velocityX, rawVx)
+    } else if (state.centerX > maxX) {
+      state.centerX = maxX
+      state.velocityX = Math.min(state.velocityX, rawVx)
     }
-    const clampedY = clamp(state.centerY, now.y - maxOffsetY, now.y + maxOffsetY)
-    if (clampedY !== state.centerY) {
-      state.centerY = clampedY
-      state.velocityY = 0
+    const minY = now.y - maxOffsetY
+    const maxY = now.y + maxOffsetY
+    if (state.centerY < minY) {
+      state.centerY = minY
+      state.velocityY = Math.max(state.velocityY, rawVy)
+    } else if (state.centerY > maxY) {
+      state.centerY = maxY
+      state.velocityY = Math.min(state.velocityY, rawVy)
     }
+    state.prevRawX = now.x
+    state.prevRawY = now.y
   }
 
   clampCenterToSource(state, sourceSize, cropWidth, cropHeight)
@@ -788,28 +949,61 @@ export function buildScreenFramingPlan(input: BuildScreenFramingPlanInput): Scre
   const follow = createFollowState()
   const raw: RawFramingSample[] = []
 
+  // Pre-sample cursor positions across [firstFill..lastFill] so the pan
+  // director can read a zero-phase pre-filtered path and confirm sustained exits
+  // while adaptive zoom and containment still inspect raw samples.
+  const fillCount = lastFill - firstFill + 1
+  const sampledCursors: Array<CursorSample | null> = new Array(fillCount).fill(null)
+  const rawPanPoints: Array<{ x: number; y: number } | null> = new Array(fillCount).fill(null)
+  let lastRawPoint: { x: number; y: number } | null = null
+  for (let offset = 0; offset < fillCount; offset++) {
+    const index = firstFill + offset
+    const timeMs = Math.min(durationMs, index * SCREEN_FRAMING_SUBSTEP_MS)
+    const sample = cursorEngine
+      ? sampleFramingCursor(state, timeMs, cursorEngine, sourceSize)
+      : null
+    sampledCursors[offset] = sample
+    if (sample) lastRawPoint = { x: sample.x, y: sample.y }
+    rawPanPoints[offset] = lastRawPoint ? { ...lastRawPoint } : null
+  }
+  const filteredPanPoints = prefilterCursorPath(
+    rawPanPoints,
+    SCREEN_FRAMING_SUBSTEP_MS,
+    FOLLOW_CAMERA_PREFILTER_TAU_MS,
+  )
+
   for (let index = firstFill; index <= lastFill; index++) {
+    const offset = index - firstFill
     const timeMs = Math.min(durationMs, index * SCREEN_FRAMING_SUBSTEP_MS)
     const progress = progressByStep[index] ?? 0
     const stage = oracle.evaluate(timeMs)
     const fillAspect = stage.fillSlot.width / Math.max(1, stage.fillSlot.height)
     const baseCrop = coverCropSize(sourceSize, fillAspect)
 
-    const now = cursorEngine ? sampleFramingCursor(state, timeMs, cursorEngine, sourceSize) : null
-    const ahead = cursorEngine
-      ? sampleFramingCursor(
-          state,
-          Math.min(timeMs + SCREEN_FRAMING_LOOKAHEAD_MS, durationMs),
-          cursorEngine,
-          sourceSize,
-        )
-      : null
+    const now = sampledCursors[offset]
+    const filteredPoint = filteredPanPoints[offset]
+    let filteredSpeedPxPerSec = 0
+    if (filteredPoint) {
+      let lo = Math.max(0, offset - 3)
+      let hi = Math.min(fillCount - 1, offset + 3)
+      while (lo < offset && !filteredPanPoints[lo]) lo += 1
+      while (hi > offset && !filteredPanPoints[hi]) hi -= 1
+      if (lo < hi) {
+        const pLo = filteredPanPoints[lo]!
+        const pHi = filteredPanPoints[hi]!
+        const spanS = ((hi - lo) * SCREEN_FRAMING_SUBSTEP_MS) / 1_000
+        if (spanS > 0) filteredSpeedPxPerSec = Math.hypot(pHi.x - pLo.x, pHi.y - pLo.y) / spanS
+      }
+    }
 
     const step = stepFollowState({
       state: follow,
       timeMs,
       now,
-      ahead,
+      filteredPoint,
+      filteredPoints: filteredPanPoints,
+      filteredIndex: offset,
+      filteredSpeedPxPerSec,
       progress,
       intensity,
       baseCrop,
