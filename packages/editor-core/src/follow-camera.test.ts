@@ -267,8 +267,8 @@ describe("calm hysteresis follow camera", () => {
       }),
     ).toBe(0.22)
     expect(resolveFollowDeadzoneRatio({ followDeadzonePercent: 0.01 })).toBe(0.01)
-    expect(resolveFollowDeadzoneRatio({ followSpeed: "balanced", followDeadzonePercent: 0.35 })).toBe(
-      0.35,
-    )
+    expect(
+      resolveFollowDeadzoneRatio({ followSpeed: "balanced", followDeadzonePercent: 0.35 }),
+    ).toBe(0.35)
   })
 })

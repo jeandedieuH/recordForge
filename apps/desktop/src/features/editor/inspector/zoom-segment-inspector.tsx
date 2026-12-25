@@ -276,7 +276,10 @@ export function ZoomSegmentInspector({ segment, onClear }: ZoomSegmentInspectorP
                     disabled={segment.locked}
                     onValueChange={(value) => {
                       if (!value) return
-                      handleUpdate({ followSpeed: value as FollowSpeed, followDeadzonePercent: null })
+                      handleUpdate({
+                        followSpeed: value as FollowSpeed,
+                        followDeadzonePercent: null,
+                      })
                     }}
                     className="flex w-full rounded-md border border-border"
                   >

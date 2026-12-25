@@ -128,7 +128,9 @@ export function resolveFollowSpeedForSegment(segment: {
   preset?: ZoomPreset
 }): FollowSpeed {
   return (
-    segment.followSpeed ?? (segment.preset ? ZOOM_PRESETS[segment.preset].followSpeed : undefined) ?? "balanced"
+    segment.followSpeed ??
+    (segment.preset ? ZOOM_PRESETS[segment.preset].followSpeed : undefined) ??
+    "balanced"
   )
 }
 

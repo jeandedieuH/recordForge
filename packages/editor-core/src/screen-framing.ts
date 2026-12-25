@@ -742,7 +742,10 @@ function stepFollowState(input: {
   const comfortRy = Math.max(1e-6, SCREEN_FRAMING_DEADZONE_RATIO * cropHeight)
   const comfortDistance = (px: number, py: number, cx: number, cy: number) =>
     Math.hypot((px - cx) / comfortRx, (py - cy) / comfortRy)
-  const confirmSteps = Math.max(0, Math.round(SCREEN_FRAMING_CONFIRM_MS / SCREEN_FRAMING_SUBSTEP_MS))
+  const confirmSteps = Math.max(
+    0,
+    Math.round(SCREEN_FRAMING_CONFIRM_MS / SCREEN_FRAMING_SUBSTEP_MS),
+  )
   const settleSteps = Math.max(
     1,
     Math.round(FOLLOW_CAMERA_SETTLE_DWELL_MS / SCREEN_FRAMING_SUBSTEP_MS),
@@ -772,7 +775,10 @@ function stepFollowState(input: {
           const lookEnd = Math.min(filteredPoints.length - 1, filteredIndex + confirmSteps)
           for (let k = filteredIndex; k <= lookEnd; k++) {
             const future = filteredPoints[k]
-            if (!future || comfortDistance(future.x, future.y, state.desiredX, state.desiredY) <= 1.0) {
+            if (
+              !future ||
+              comfortDistance(future.x, future.y, state.desiredX, state.desiredY) <= 1.0
+            ) {
               sustained = false
               break
             }
@@ -836,9 +842,7 @@ function stepFollowState(input: {
     : 0
   let effSmoothTimeS = SCREEN_FRAMING_SMOOTH_TIME_S
   if (edgeRatio > FOLLOW_CAMERA_URGENCY_START) {
-    const u = clamp01(
-      (edgeRatio - FOLLOW_CAMERA_URGENCY_START) / (1 - FOLLOW_CAMERA_URGENCY_START),
-    )
+    const u = clamp01((edgeRatio - FOLLOW_CAMERA_URGENCY_START) / (1 - FOLLOW_CAMERA_URGENCY_START))
     const blend = u * u * (3 - 2 * u)
     const urgentTarget = Math.min(SCREEN_FRAMING_SMOOTH_TIME_S, FOLLOW_CAMERA_URGENCY_MIN_SMOOTH_S)
     effSmoothTimeS =
@@ -848,10 +852,24 @@ function stepFollowState(input: {
   const omegaPan = 2 / effSmoothTimeS
   const dampPan =
     1 / (1 + omegaPan * dtS + 0.48 * (omegaPan * dtS) ** 2 + 0.235 * (omegaPan * dtS) ** 3)
-  const nextX = smoothDampAxis(state.centerX, state.desiredX, state.velocityX, omegaPan, dtS, dampPan)
+  const nextX = smoothDampAxis(
+    state.centerX,
+    state.desiredX,
+    state.velocityX,
+    omegaPan,
+    dtS,
+    dampPan,
+  )
   state.centerX = nextX.value
   state.velocityX = nextX.velocity
-  const nextY = smoothDampAxis(state.centerY, state.desiredY, state.velocityY, omegaPan, dtS, dampPan)
+  const nextY = smoothDampAxis(
+    state.centerY,
+    state.desiredY,
+    state.velocityY,
+    omegaPan,
+    dtS,
+    dampPan,
+  )
   state.centerY = nextY.value
   state.velocityY = nextY.velocity
 

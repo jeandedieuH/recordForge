@@ -188,9 +188,7 @@ export function smoothDampStep(
  * sweep, an off-core click, or approaches the safe margin. Once the cursor
  * slows and settles near the new center, the camera re-locks cleanly.
  */
-export function simulateFollowCamera(
-  input: SimulateFollowCameraInput,
-): FollowCameraSimSample[] {
+export function simulateFollowCamera(input: SimulateFollowCameraInput): FollowCameraSimSample[] {
   const startMs = input.startMs
   const endMs = Math.max(startMs + 1, input.endMs)
   const durationMs = endMs - startMs
@@ -221,7 +219,9 @@ export function simulateFollowCamera(
     center: { x: number; y: number },
   ): number => {
     if (comfortRx <= 1e-6 || comfortRy <= 1e-6) {
-      return Math.hypot(point.x - center.x, point.y - center.y) > 1e-6 ? Number.POSITIVE_INFINITY : 0
+      return Math.hypot(point.x - center.x, point.y - center.y) > 1e-6
+        ? Number.POSITIVE_INFINITY
+        : 0
     }
     return Math.hypot((point.x - center.x) / comfortRx, (point.y - center.y) / comfortRy)
   }
@@ -489,10 +489,7 @@ function clampControlToBounds(
   }
 }
 
-function isStaticSample(
-  sample: FollowCameraSimSample,
-  anchor: { x: number; y: number },
-): boolean {
+function isStaticSample(sample: FollowCameraSimSample, anchor: { x: number; y: number }): boolean {
   return (
     Math.hypot(sample.center.x - anchor.x, sample.center.y - anchor.y) <= 1e-4 &&
     Math.hypot(sample.velocityPxPerMs.x, sample.velocityPxPerMs.y) <= 1e-4
@@ -635,7 +632,9 @@ export function fitFollowCursorMotionPlan(
   const segments: RenderPlanZoomMotionSegment[] = []
   for (const seg of rawSegments) {
     const startMs =
-      segments.length > 0 ? segments[segments.length - 1].endMs : Math.round(seg.startMs - timeOffsetMs)
+      segments.length > 0
+        ? segments[segments.length - 1].endMs
+        : Math.round(seg.startMs - timeOffsetMs)
     const endMs = Math.round(seg.endMs - timeOffsetMs)
     if (endMs <= startMs) {
       if (segments.length > 0) {

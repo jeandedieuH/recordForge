@@ -562,7 +562,9 @@ function sliceSimSamples(
   const start = interpolateSimSampleAt(samples, windowStartMs)
   const end = interpolateSimSampleAt(samples, windowEndMs)
   const interior = samples.filter(
-    (sample) => sample.timeMs > windowStartMs + SUBSTEP_TIME_EPSILON_MS && sample.timeMs < windowEndMs - SUBSTEP_TIME_EPSILON_MS,
+    (sample) =>
+      sample.timeMs > windowStartMs + SUBSTEP_TIME_EPSILON_MS &&
+      sample.timeMs < windowEndMs - SUBSTEP_TIME_EPSILON_MS,
   )
   return [start, ...interior, end]
 }
