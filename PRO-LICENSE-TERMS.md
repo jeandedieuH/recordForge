@@ -5,7 +5,7 @@
 > RecordForge source code, and they cannot add restrictions to the GPL
 > software itself.
 
-Last updated: 2026-11-17
+Last updated: 2026-12-25
 
 ## 1. What you are buying
 
@@ -17,8 +17,8 @@ is GPL-3.0.
 
 ## 2. License scope
 
-- **Pro Lifetime**: the current price displayed at checkout ($50 USD at
-  launch); it is a one-time purchase, not a subscription.
+- **Pro Lifetime**: the current price displayed at checkout ($75 USD as of
+  2026-12-25); it is a one-time purchase, not a subscription.
 - **Devices**: **one device** activated at a time (any of Windows, macOS,
   Linux). You may deactivate in the app (Settings → License → Deactivate)
   and re-use the seat on another device — the seat is movable, it is not a

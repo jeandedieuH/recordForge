@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router"
 import { AppWindow, ArrowDown, Command, Terminal } from "lucide-react"
+import { PRO_PRICE } from "../../lib/pricing"
 import { Reveal } from "./reveal"
 
 /** Closing call-to-action band above the footer. */
@@ -39,7 +40,7 @@ export function CtaSection() {
                 to="/pricing"
                 className="font-medium text-foreground underline-offset-4 transition-colors duration-fast ease-forge hover:text-accent hover:underline"
               >
-                Pro $50 — one-time
+                Pro {PRO_PRICE} — one-time
               </Link>
             </p>
             <div className="flex items-center gap-4 text-subtle-foreground">

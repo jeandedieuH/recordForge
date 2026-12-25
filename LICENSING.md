@@ -53,7 +53,7 @@ capped at 1920×1080 and the five Pro feature groups are gated (see
 
 **Usage scope (official builds):** the Free tier is licensed for personal,
 non-commercial use. Using RecordForge for commercial work requires a Pro
-key ($50 one-time, one movable device seat). This scope is a term of the
+key ($75 one-time, one movable device seat). This scope is a term of the
 official-build distribution — it is not, and cannot be, a restriction on
 the GPL-licensed source code, which remains free to build, modify, and use
 for any purpose (see "Honest limits" below).

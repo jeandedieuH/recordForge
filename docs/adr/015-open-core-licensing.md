@@ -16,6 +16,10 @@ tier plus a low-cost Pro Lifetime license (launch: $39, $29 founder price).
 > official builds is additionally scoped to personal, non-commercial use;
 > commercial use requires a Pro key. See `PRO-LICENSE-TERMS.md` and
 > `LICENSING.md` for the current terms.
+>
+> **Revision (2026-12-25):** Pro Lifetime is updated from $50 to a flat
+> **$75**; the one movable device seat and personal-use Free tier scope
+> are unchanged.
 
 That decision forces a licensing question: the desktop app is GPL-3.0, the
 features being gated are already shipped in the GPL codebase, and a pure-GPL

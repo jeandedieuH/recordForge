@@ -9,8 +9,8 @@
 export const CHECKOUT_URL =
   "https://buy.polar.sh/polar_cl_ZrbOX8Isev0738LkzZkssAri6FHjoMGZu1Xau0hyFbF"
 
-/** Pro Lifetime is a flat $50 — no launch discounts. */
-export const PRO_PRICE = "$50"
+/** Pro Lifetime is a flat $75 — no launch discounts. */
+export const PRO_PRICE = "$75"
 export const PRO_DEVICES = "1 device"
 
 export interface PlanFeature {
@@ -48,8 +48,7 @@ export const PRO_FAQ: { question: string; answer: string }[] = [
   },
   {
     question: "Can I use the Free tier for commercial work?",
-    answer:
-      "No — in official builds the Free tier is licensed for personal, non-commercial use only. If RecordForge is part of your work or business, that's what Pro is for: one $50 purchase covers commercial use, 4K exports, and every Pro feature.",
+    answer: `No — in official builds the Free tier is licensed for personal, non-commercial use only. If RecordForge is part of your work or business, that's what Pro is for: one ${PRO_PRICE} purchase covers commercial use, 4K exports, and every Pro feature.`,
   },
   {
     question: "Do I need to stay online for Pro?",
