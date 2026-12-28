@@ -529,6 +529,20 @@ function BasicCursorSettings({
           />
         </div>
 
+        <div className="flex items-center justify-between pt-1 border-t border-border">
+          <div className="space-y-0.5">
+            <p className="font-medium text-[11px]">Show over app pointers</p>
+            <p className="text-[10px] text-muted-foreground">
+              Draw a crosshair icon where apps like AutoCAD hide the system cursor
+            </p>
+          </div>
+          <Switch
+            aria-label="Show over app pointers"
+            checked={settings.showOverAppPointer ?? false}
+            onCheckedChange={(value) => onChange({ showOverAppPointer: value })}
+          />
+        </div>
+
         <div className="space-y-2 pt-1 border-t border-border">
           <div className="flex items-center justify-between pt-1">
             <div className="space-y-0.5">

@@ -173,15 +173,16 @@ export function CustomCursorOverlay({
   const baseScale = unzoomedScale * (frame.clickScale ?? 1)
   const cursorScale = baseScale * zoomed.scale
   const isCursorVisible = cursorSettings.enabled && frame.visible && frame.opacity > 0
-  const hasMotionBlur = isCursorVisible && (motionBlurSamples?.length ?? 0) > 1
+  const isIconVisible = cursorSettings.enabled && frame.iconVisible && frame.opacity > 0
+  const hasMotionBlur = isIconVisible && (motionBlurSamples?.length ?? 0) > 1
   const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1
 
   useEffect(() => {
-    if (!motionBlurEnabled || !isCursorVisible || !containerWidth || !containerHeight) return
+    if (!motionBlurEnabled || !isIconVisible || !containerWidth || !containerHeight) return
     void preloadCursorMotionBitmap(asset, cursorMarkup, cursorSettings, unzoomedScale, dpr)
   }, [
     motionBlurEnabled,
-    isCursorVisible,
+    isIconVisible,
     containerWidth,
     containerHeight,
     asset,
@@ -324,7 +325,7 @@ export function CustomCursorOverlay({
         : null}
 
       {/* Custom cursor icon — linear shutter accumulator when motion blur is active */}
-      {isCursorVisible
+      {isIconVisible
         ? (() => {
             const tx = posX - asset.hotspotX * (asset.width / 24) * cursorScale
             const ty = posY - asset.hotspotY * (asset.height / 24) * cursorScale

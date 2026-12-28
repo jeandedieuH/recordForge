@@ -27,7 +27,7 @@ const DEFAULT_ADAPTIVE_SPEED_REF = 2000
 
 // Packed frame layout shared with CursorEngine::evaluate_packed in
 // packages/cursor-engine: HEADER fields then CLICK fields per active click.
-export const PACKED_FRAME_HEADER_LEN = 10
+export const PACKED_FRAME_HEADER_LEN = 11
 export const PACKED_CLICK_LEN = 8
 
 const CLICK_BUTTON_BY_INDEX = ["left", "right", "middle"] as const
@@ -59,6 +59,7 @@ export function decodePackedCursorFrame(
     sourceX: packed[1],
     sourceY: packed[2],
     visible: packed[3] !== 0,
+    iconVisible: packed[10] !== 0,
     opacity: packed[4],
     shapeId: shapeIndex >= 0 ? (shapeIds[shapeIndex] ?? "") : "",
     isIdle: packed[5] !== 0,
@@ -74,6 +75,7 @@ function hiddenCursorFrame(timeMs: number): CursorFrame {
     sourceX: 0,
     sourceY: 0,
     visible: false,
+    iconVisible: false,
     opacity: 0,
     shapeId: "",
     isIdle: false,

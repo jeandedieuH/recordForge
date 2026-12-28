@@ -436,6 +436,9 @@ pub struct CursorSettings {
     pub spotlight_radius: f64,
     pub spotlight_dim_opacity: f64,
     pub hide_native_cursor: bool,
+    /// Draw our cursor glyph where the application hides the OS cursor and
+    /// paints its own pointer. Feature visibility still applies either way.
+    pub show_over_app_pointer: bool,
     pub smooth_movement: bool,
     pub smooth_factor: f64,
     pub auto_hide_idle: bool,
@@ -503,6 +506,7 @@ impl Default for CursorSettings {
             spotlight_radius: 120.0,
             spotlight_dim_opacity: 0.5,
             hide_native_cursor: true,
+            show_over_app_pointer: false,
             smooth_movement: true,
             smooth_factor: 0.25,
             auto_hide_idle: false,
@@ -598,6 +602,9 @@ pub struct CursorFrame {
     pub source_x: f64,
     pub source_y: f64,
     pub visible: bool,
+    /// Whether RecordForge's own cursor glyph should be drawn. Feature effects
+    /// use `visible`; only glyph rasterization uses this narrower flag.
+    pub icon_visible: bool,
     pub opacity: f64,
     pub shape_id: String,
     pub is_idle: bool,
@@ -722,12 +729,21 @@ pub fn evaluate_cubic_motion_plan(
     })
 }
 
+/// Source-pixel travel inside one hidden run that proves the application is
+/// painting its own pointer rather than the OS cursor merely being absent
+/// (fullscreen video, hide-while-typing).
+const APP_POINTER_MIN_TRAVEL_PX: f64 = 4.0;
+/// Shape used for app-drawn pointers: the hidden OS shape is meaningless, and
+/// a centred crosshair best covers the pointer artwork the app painted.
+pub const APP_POINTER_SHAPE_ID: &str = "crosshair";
+
 #[derive(Debug, Clone)]
 struct PreparedEvent {
     t_ms: u64,
     denoised_x: f64,
     denoised_y: f64,
     visible: bool,
+    app_drawn: bool,
     shape_id: String,
     speed_px_per_sec: f64,
     last_motion_ms: u64,
@@ -967,6 +983,7 @@ impl CursorEngine {
                 denoised_x,
                 denoised_y,
                 visible: event.visible,
+                app_drawn: false,
                 shape_id,
                 speed_px_per_sec,
                 last_motion_ms,
@@ -985,6 +1002,60 @@ impl CursorEngine {
                     *end_index = i;
                 }
                 current_start = i + 1;
+            }
+        }
+
+        // Detect runs where the application hides the OS cursor but paints its
+        // own pointer. Movement inside one contiguous hidden run is the strong
+        // signal; a click edge followed by another hidden sample is the other
+        // (a trailing click is how legacy telemetry records "hidden while
+        // pressed"). Evidence is causal rather than
+        // retroactive: an idle video player can hide a stationary OS cursor for
+        // minutes, and the movement that finally unhides it must not expose that
+        // whole earlier interval. Once movement or a click proves that the app
+        // is painting its own pointer, the rest of the same hidden run remains
+        // feature-visible. Runs break at telemetry gaps (the segment index
+        // already encodes those), and every event is visited once, so detection
+        // stays O(n) even for hour-long 120 Hz captures. This intentionally
+        // needs no telemetry-format change: existing recordings are
+        // reinterpreted at engine construction.
+        let mut run_open = false;
+        let mut run_first_x = 0.0;
+        let mut run_first_y = 0.0;
+        let mut evidence_active = false;
+        for index in 0..count {
+            let starts_segment = segment_start_index[index] == index;
+            if prepared[index].visible || starts_segment {
+                run_open = false;
+                evidence_active = false;
+            }
+            if prepared[index].visible {
+                continue;
+            }
+            if !run_open {
+                let (source_x, source_y) = telemetry.events[index].source();
+                run_open = true;
+                run_first_x = source_x;
+                run_first_y = source_y;
+                evidence_active = false;
+            }
+            let next = index + 1;
+            if prepared[index].is_click_edge
+                && next < count
+                && !prepared[next].visible
+                && segment_start_index[next] == segment_start_index[index]
+            {
+                evidence_active = true;
+            }
+            let (source_x, source_y) = telemetry.events[index].source();
+            let dx = source_x - run_first_x;
+            let dy = source_y - run_first_y;
+            if (dx * dx + dy * dy).sqrt() >= APP_POINTER_MIN_TRAVEL_PX {
+                evidence_active = true;
+            }
+            if evidence_active {
+                prepared[index].app_drawn = true;
+                prepared[index].shape_id = APP_POINTER_SHAPE_ID.into();
             }
         }
 
@@ -1154,6 +1225,7 @@ impl CursorEngine {
                 source_x: 0.0,
                 source_y: 0.0,
                 visible: false,
+                icon_visible: false,
                 opacity: 0.0,
                 shape_id: String::new(),
                 is_idle: false,
@@ -1204,7 +1276,8 @@ impl CursorEngine {
             opacity = opacity_before + (1.0 - opacity_before) * fade_in;
         }
 
-        let visible = settings.enabled && event.visible && opacity > 0.0;
+        let visible = settings.enabled && (event.visible || event.app_drawn) && opacity > 0.0;
+        let icon_visible = visible && (event.visible || settings.show_over_app_pointer);
         let click_scale = self.calculate_click_scale(time_ms, settings);
 
         if settings.click_press_animation {
@@ -1216,6 +1289,7 @@ impl CursorEngine {
             source_x,
             source_y,
             visible,
+            icon_visible,
             opacity,
             shape_id: event.shape_id.clone(),
             is_idle,
@@ -1235,11 +1309,12 @@ impl CursorEngine {
     /// bridge, avoiding per-frame JSON. Layout: `PACKED_FRAME_HEADER_LEN`
     /// leading fields then `PACKED_CLICK_LEN` fields per active click:
     /// `[sourceTimeMs, sourceX, sourceY, visible(0/1), opacity, isIdle(0/1),
-    /// velocityPxPerSec, clickScale, shapeIndex, clickCount, ...per click:
+    /// velocityPxPerSec, clickScale, shapeIndex, clickCount, iconVisible(0/1),
+    /// ...per click:
     /// button(0 left/1 right/2 middle), startMs, sourceX, sourceY, progress,
     /// intensity, expand, fade]`.
     pub fn evaluate_packed(&self, time_ms: f64, settings: &CursorSettings) -> Vec<f64> {
-        const HEADER_LEN: usize = 10;
+        const HEADER_LEN: usize = 11;
         const CLICK_LEN: usize = 8;
 
         let frame = self.evaluate(time_ms, settings);
@@ -1259,6 +1334,7 @@ impl CursorEngine {
             .unwrap_or(-1.0);
         packed.push(shape_index);
         packed.push(frame.active_clicks.len() as f64);
+        packed.push(f64::from(frame.icon_visible));
         for click in &frame.active_clicks {
             packed.push(match click.button {
                 CursorButton::Left => 0.0,
@@ -3073,9 +3149,9 @@ mod tests {
         assert_eq!(engine.shape_ids(), ["arrow", "ibeam"]);
 
         // Header: [sourceTimeMs, sourceX, sourceY, visible, opacity, isIdle,
-        // velocityPxPerSec, clickScale, shapeIndex, clickCount].
+        // velocityPxPerSec, clickScale, shapeIndex, clickCount, iconVisible].
         let at_click = engine.evaluate_packed(100.0, &settings);
-        assert_eq!(at_click.len(), 10 + 8);
+        assert_eq!(at_click.len(), 11 + 8);
         assert_eq!(at_click[0], 100.0);
         assert!((at_click[1] - 100.0).abs() < 0.001); // click anchors sourceX exactly
         assert!(at_click[2].abs() < 0.001); // sourceY
@@ -3085,21 +3161,22 @@ mod tests {
         assert_eq!(at_click[7], 1.0); // clickScale untouched at the click instant
         assert_eq!(at_click[8], 0.0); // shapeIndex 0 -> "arrow"
         assert_eq!(at_click[9], 1.0); // clickCount
+        assert_eq!(at_click[10], 1.0); // iconVisible
 
         // Per click: [button(0 left/1 right/2 middle), startMs, sourceX,
         // sourceY, progress, intensity, expand, fade].
-        assert_eq!(at_click[10], 0.0);
-        assert_eq!(at_click[11], 100.0);
-        assert!((at_click[12] - 100.0).abs() < 0.001);
-        assert!(at_click[13].abs() < 0.001);
-        assert!(at_click[14].abs() < 0.001); // progress 0
-        assert!((at_click[15] - 1.0).abs() < 0.001); // intensity 1
-        assert!(at_click[16].abs() < 0.001); // expand 0
-        assert!((at_click[17] - 1.0).abs() < 0.001); // fade 1
+        assert_eq!(at_click[11], 0.0);
+        assert_eq!(at_click[12], 100.0);
+        assert!((at_click[13] - 100.0).abs() < 0.001);
+        assert!(at_click[14].abs() < 0.001);
+        assert!(at_click[15].abs() < 0.001); // progress 0
+        assert!((at_click[16] - 1.0).abs() < 0.001); // intensity 1
+        assert!(at_click[17].abs() < 0.001); // expand 0
+        assert!((at_click[18] - 1.0).abs() < 0.001); // fade 1
 
         // Later frames carry the second shape id and no clicks.
         let later = engine.evaluate_packed(600.0, &settings);
-        assert_eq!(later.len(), 10);
+        assert_eq!(later.len(), 11);
         assert_eq!(later[8], 1.0); // shapeIndex 1 -> "ibeam"
         assert_eq!(later[9], 0.0);
 
@@ -3362,5 +3439,203 @@ mod tests {
             .velocity_px_per_sec;
         assert!((v60 - 1000.0).abs() < 5.0, "v60={v60}");
         assert!((v120 - 1000.0).abs() < 5.0, "v120={v120}");
+    }
+
+    fn hidden_event(t_ms: u64, x: f64, y: f64, button_event: &str) -> CursorEvent {
+        CursorEvent {
+            t_ms,
+            x,
+            y,
+            visible: false,
+            shape_id: Some("unknown".into()),
+            button_event: Some(button_event.into()),
+            buttons: CursorButtonState {
+                left: button_event == "left-down" || button_event == "left-held",
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn moving_hidden_run_is_app_drawn_with_crosshair_shape_and_active_click() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 102.0, 100.0, "none"),
+            hidden_event(32, 104.0, 100.0, "left-down"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let frame = engine.evaluate(32.0, &CursorSettings::default());
+
+        assert!(frame.visible);
+        assert!(!frame.icon_visible);
+        assert_eq!(frame.shape_id, APP_POINTER_SHAPE_ID);
+        assert!(frame
+            .active_clicks
+            .iter()
+            .any(|click| click.button == CursorButton::Left && click.start_ms == 32));
+    }
+
+    #[test]
+    fn show_over_app_pointer_makes_app_drawn_icon_visible() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 102.0, 100.0, "none"),
+            hidden_event(32, 104.0, 100.0, "none"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let settings = CursorSettings {
+            show_over_app_pointer: true,
+            ..Default::default()
+        };
+        let frame = engine.evaluate(32.0, &settings);
+
+        assert!(frame.visible);
+        assert!(frame.icon_visible);
+        assert_eq!(frame.shape_id, APP_POINTER_SHAPE_ID);
+    }
+
+    #[test]
+    fn stationary_hidden_run_without_clicks_stays_hidden_with_setting_on() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 100.0, 100.0, "none"),
+            hidden_event(32, 100.0, 100.0, "none"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let settings = CursorSettings {
+            show_over_app_pointer: true,
+            ..Default::default()
+        };
+        let frame = engine.evaluate(32.0, &settings);
+
+        assert!(!frame.visible);
+        assert!(!frame.icon_visible);
+    }
+
+    #[test]
+    fn stationary_hidden_run_with_click_edge_is_app_drawn() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 100.0, 100.0, "left-down"),
+            hidden_event(32, 100.0, 100.0, "none"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let frame = engine.evaluate(16.0, &CursorSettings::default());
+
+        assert!(frame.visible);
+        assert!(!frame.icon_visible);
+    }
+
+    #[test]
+    fn trailing_hidden_click_is_not_app_drawn() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 100.0, 100.0, "left-down"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+
+        assert!(!engine.evaluate(16.0, &CursorSettings::default()).visible);
+    }
+
+    #[test]
+    fn app_drawn_travel_threshold_is_inclusive_at_four_source_pixels() {
+        let short = CursorEngine::new(
+            make_telemetry(vec![
+                hidden_event(0, 100.0, 100.0, "none"),
+                hidden_event(16, 103.9, 100.0, "none"),
+            ]),
+            CursorEngineOptions::default(),
+        )
+        .unwrap();
+        let at_threshold = CursorEngine::new(
+            make_telemetry(vec![
+                hidden_event(0, 100.0, 100.0, "none"),
+                hidden_event(16, 104.0, 100.0, "none"),
+            ]),
+            CursorEngineOptions::default(),
+        )
+        .unwrap();
+
+        assert!(!short.evaluate(16.0, &CursorSettings::default()).visible);
+        assert!(
+            at_threshold
+                .evaluate(16.0, &CursorSettings::default())
+                .visible
+        );
+    }
+
+    #[test]
+    fn app_drawn_evidence_does_not_reveal_the_hidden_prefix() {
+        let mut events: Vec<CursorEvent> = (0..=496)
+            .step_by(16)
+            .map(|t_ms| hidden_event(t_ms as u64, 100.0, 100.0, "none"))
+            .collect();
+        events.push(hidden_event(512, 104.0, 100.0, "none"));
+        events.push(hidden_event(528, 104.0, 100.0, "none"));
+        let engine =
+            CursorEngine::new(make_telemetry(events), CursorEngineOptions::default()).unwrap();
+
+        assert!(!engine.evaluate(496.0, &CursorSettings::default()).visible);
+        assert!(engine.evaluate(512.0, &CursorSettings::default()).visible);
+        assert!(engine.evaluate(528.0, &CursorSettings::default()).visible);
+    }
+
+    #[test]
+    fn movement_across_a_telemetry_gap_does_not_make_hidden_runs_app_drawn() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 100.0, 100.0, "none"),
+            hidden_event(1_000, 110.0, 100.0, "none"),
+            hidden_event(1_016, 110.0, 100.0, "none"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+
+        assert!(!engine.evaluate(1_016.0, &CursorSettings::default()).visible);
+    }
+
+    #[test]
+    fn normal_visible_events_keep_their_shape_and_icon_visibility() {
+        let telemetry = make_telemetry(vec![
+            CursorEvent {
+                t_ms: 0,
+                x: 100.0,
+                y: 100.0,
+                visible: true,
+                shape_id: Some("arrow".into()),
+                ..Default::default()
+            },
+            CursorEvent {
+                t_ms: 16,
+                x: 104.0,
+                y: 100.0,
+                visible: true,
+                shape_id: Some("arrow".into()),
+                ..Default::default()
+            },
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let frame = engine.evaluate(16.0, &CursorSettings::default());
+
+        assert!(frame.visible);
+        assert!(frame.icon_visible);
+        assert_eq!(frame.shape_id, "arrow");
+    }
+
+    #[test]
+    fn disabled_cursor_settings_hide_visible_and_icon_visible() {
+        let telemetry = make_telemetry(vec![
+            hidden_event(0, 100.0, 100.0, "none"),
+            hidden_event(16, 104.0, 100.0, "none"),
+        ]);
+        let engine = CursorEngine::new(telemetry, CursorEngineOptions::default()).unwrap();
+        let settings = CursorSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        let frame = engine.evaluate(16.0, &settings);
+
+        assert!(!frame.visible);
+        assert!(!frame.icon_visible);
     }
 }

@@ -84,6 +84,7 @@ export const cursorSettingsFields = {
   spotlightRadius: z.number().min(40).max(300),
   spotlightDimOpacity: z.number().min(0).max(0.9),
   hideNativeCursor: z.boolean(),
+  showOverAppPointer: z.boolean(),
   shapeMode: cursorShapeModeSchema,
   /**
    * `legacy` keeps `scale` as an absolute multiplier; `dpi` additionally
@@ -123,6 +124,7 @@ export const cursorSettingsSchema = z.object({
   spotlightRadius: cursorSettingsFields.spotlightRadius.default(120),
   spotlightDimOpacity: cursorSettingsFields.spotlightDimOpacity.default(0.5),
   hideNativeCursor: cursorSettingsFields.hideNativeCursor.default(true),
+  showOverAppPointer: cursorSettingsFields.showOverAppPointer.default(false),
   shapeMode: cursorSettingsFields.shapeMode.default("optimized"),
   // Existing projects parse as `legacy` so their cursor size never changes.
   sizeModel: cursorSettingsFields.sizeModel.default("legacy"),

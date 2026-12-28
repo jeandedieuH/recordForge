@@ -773,7 +773,8 @@ pub fn create_project(
                 "spotlightMode": false,
                 "spotlightRadius": 120,
                 "spotlightDimOpacity": 0.5,
-                "hideNativeCursor": true
+                "hideNativeCursor": true,
+                "showOverAppPointer": false
             }
         }),
         assets: vec![screen_asset],

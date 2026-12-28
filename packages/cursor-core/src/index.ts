@@ -461,6 +461,19 @@ export function cursorRangeOverrideLabels(
     })
   }
 
+  const effectiveAppPointer = range.settings?.showOverAppPointer
+  if (
+    base &&
+    effectiveAppPointer !== undefined &&
+    effectiveAppPointer !== base.showOverAppPointer
+  ) {
+    badges.push({
+      key: "app-pointer",
+      label: effectiveAppPointer ? "Over app pointer" : "App pointer only",
+      variant: "secondary",
+    })
+  }
+
   const effectiveShapeMode = range.settings?.shapeMode
   if (base && effectiveShapeMode && effectiveShapeMode !== base.shapeMode) {
     badges.push({

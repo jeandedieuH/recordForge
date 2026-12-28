@@ -126,6 +126,7 @@ function framesAreEqual(
   expect(wasm.sourceX).toBeCloseTo(ts.sourceX, 1)
   expect(wasm.sourceY).toBeCloseTo(ts.sourceY, 1)
   expect(wasm.visible).toBe(ts.visible)
+  expect(wasm.iconVisible).toBe(ts.iconVisible)
   expect(wasm.opacity).toBeCloseTo(ts.opacity, 2)
   expect(wasm.isIdle).toBe(ts.isIdle)
   expect(wasm.shapeId).toBe(ts.shapeId)
@@ -407,6 +408,44 @@ describe("cursor engine cross-language parity", () => {
           expect(wasmSamples[i].x).toBeCloseTo(tsSamples[i].x, 2)
           expect(wasmSamples[i].y).toBeCloseTo(tsSamples[i].y, 2)
         }
+      }
+    }
+  })
+
+  it("app-drawn hidden runs are identical between wasm and typescript for both icon settings", () => {
+    const hidden = (tMs: number, x: number, y: number, buttonEvent = "none", left = false) => ({
+      tMs,
+      rawX: x,
+      rawY: y,
+      sourceX: x,
+      sourceY: y,
+      buttons: { left, right: false, middle: false, x1: false, x2: false },
+      buttonEvent,
+      visible: false,
+      shapeId: "unknown",
+      shapeChanged: false,
+    })
+    const telemetry = normalizeCursorTelemetry({
+      recordingId: "app-drawn-parity",
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      sampleRateHz: 60,
+      events: [
+        hidden(0, 100, 100),
+        hidden(16, 100, 100),
+        hidden(32, 100, 100),
+        hidden(48, 102, 100),
+        hidden(64, 104, 100),
+        hidden(80, 104, 100),
+      ],
+    })
+    const tsEngine = createCursorEngine(telemetry)
+    const wasmEngine = createWasmEngine(telemetry)
+
+    for (const showOverAppPointer of [false, true]) {
+      const settings: CursorSettings = { ...defaultCursorSettings, showOverAppPointer }
+      for (const timeMs of [0, 16, 32, 48, 64, 80]) {
+        framesAreEqual(wasmEngine.evaluate(timeMs, settings), tsEngine.evaluate(timeMs, settings))
       }
     }
   })

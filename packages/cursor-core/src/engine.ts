@@ -34,6 +34,8 @@ export interface CursorFrame {
   sourceX: number
   sourceY: number
   visible: boolean
+  /** Whether RecordForge's own cursor glyph should be drawn; feature effects use `visible`. */
+  iconVisible: boolean
   opacity: number
   /** Shape identifier from the telemetry, or an empty string if unavailable. */
   shapeId: string
@@ -63,6 +65,7 @@ interface PreparedEvent {
   denoisedX: number
   denoisedY: number
   visible: boolean
+  appDrawn: boolean
   shapeId: string
   shapeChanged: boolean
   buttonEvent: CursorTelemetryEvent["buttonEvent"]
@@ -105,6 +108,13 @@ const SPEED_WINDOW_HALF_MS = 24
 // Matched bandwidth exponent for the two-stage zero-phase smoother.
 const SMOOTHING_STAGE_EXPONENT = Math.SQRT2
 const IDLE_FADE_IN_MS = 150
+
+// Source-pixel travel inside one hidden run that proves the application is
+// painting its own pointer rather than the OS cursor merely being absent.
+const APP_POINTER_MIN_TRAVEL_PX = 4
+// Shape used for app-drawn pointers: the hidden OS shape is meaningless, and a
+// centred crosshair best covers the pointer artwork the app painted.
+const APP_POINTER_SHAPE_ID = "crosshair"
 
 // Button-aware press model. Mirrors packages/cursor-engine/src/lib.rs.
 const PRESS_SCALE = 0.8 // cursor scale while an enabled button is held
@@ -320,6 +330,7 @@ export function createCursorEngine(
         sourceX: 0,
         sourceY: 0,
         visible: false,
+        iconVisible: false,
         opacity: 0,
         shapeId: "",
         isIdle: false,
@@ -462,6 +473,7 @@ export function createCursorEngine(
       denoisedX,
       denoisedY,
       visible: event.visible,
+      appDrawn: false,
       shapeId: event.shapeId,
       shapeChanged: event.shapeChanged,
       buttonEvent: event.buttonEvent,
@@ -484,6 +496,56 @@ export function createCursorEngine(
         segmentEndIndex[j] = i
       }
       currentStart = i + 1
+    }
+  }
+
+  // Detect runs where the application hides the OS cursor but paints its own
+  // pointer. Movement inside one contiguous hidden run is the strong signal;
+  // a click edge followed by another hidden sample is the other (a trailing
+  // click is how legacy telemetry records "hidden while pressed"). Evidence is
+  // causal rather than retroactive: an
+  // idle video player can hide a stationary OS cursor for minutes, and the
+  // movement that finally unhides it must not expose that whole earlier
+  // interval. Once movement or a click proves that the app is painting its own
+  // pointer, the rest of the same hidden run remains feature-visible. Runs
+  // break at telemetry gaps and each event is visited once, keeping
+  // construction O(n) for long high-rate captures. Existing recordings need no
+  // telemetry migration. Mirrors packages/cursor-engine/src/lib.rs.
+  let runOpen = false
+  let runFirstX = 0
+  let runFirstY = 0
+  let evidenceActive = false
+  for (let index = 0; index < count; index++) {
+    const startsSegment = segmentStartIndex[index] === index
+    if (prepared[index].visible || startsSegment) {
+      runOpen = false
+      evidenceActive = false
+    }
+    if (prepared[index].visible) continue
+    if (!runOpen) {
+      runOpen = true
+      runFirstX = events[index].sourceX
+      runFirstY = events[index].sourceY
+      evidenceActive = false
+    }
+    const next = index + 1
+    if (
+      prepared[index].isClickEdge &&
+      next < count &&
+      !prepared[next].visible &&
+      segmentStartIndex[next] === segmentStartIndex[index]
+    ) {
+      evidenceActive = true
+    }
+    if (
+      Math.hypot(events[index].sourceX - runFirstX, events[index].sourceY - runFirstY) >=
+      APP_POINTER_MIN_TRAVEL_PX
+    ) {
+      evidenceActive = true
+    }
+    if (evidenceActive) {
+      prepared[index].appDrawn = true
+      prepared[index].shapeId = APP_POINTER_SHAPE_ID
     }
   }
 
@@ -982,7 +1044,8 @@ export function createCursorEngine(
       opacity = opacityBefore + (1 - opacityBefore) * fadeIn
     }
 
-    const visible = settings.enabled && event.visible && opacity > 0
+    const visible = settings.enabled && (event.visible || event.appDrawn) && opacity > 0
+    const iconVisible = visible && (event.visible || settings.showOverAppPointer)
     const clickScale = calculateClickScale(timeMs, settings)
 
     const point =
@@ -995,6 +1058,7 @@ export function createCursorEngine(
       sourceX: point.x,
       sourceY: point.y,
       visible,
+      iconVisible,
       opacity,
       shapeId: getEffectiveShapeId(event),
       isIdle,

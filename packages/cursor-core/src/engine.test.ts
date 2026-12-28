@@ -791,4 +791,153 @@ describe("cursor engine", () => {
     expect(Math.abs(v60 - 1000)).toBeLessThan(5)
     expect(Math.abs(v120 - 1000)).toBeLessThan(5)
   })
+
+  describe("app-drawn pointers", () => {
+    const hiddenEvent = (
+      tMs: number,
+      x: number,
+      y: number,
+      buttonEvent = "none",
+      isLeft = false,
+    ) => ({
+      ...v2Event(tMs, x, y, buttonEvent, isLeft, false, false, false),
+      rawX: Math.round(x),
+      rawY: Math.round(y),
+    })
+
+    const hiddenTelemetry = (events: ReturnType<typeof hiddenEvent>[]) =>
+      normalizeCursorTelemetry({
+        recordingId: "app-drawn",
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        sampleRateHz: 60,
+        events,
+      })
+
+    it("treats a moving hidden run as app-drawn, keeps the glyph off by default, and keeps clicks", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([
+          hiddenEvent(0, 100, 100),
+          hiddenEvent(16, 102, 100),
+          hiddenEvent(32, 104, 100, "left-down", true),
+        ]),
+      )
+      const frame = engine.evaluate(32, defaultCursorSettings)
+
+      expect(frame.visible).toBe(true)
+      expect(frame.iconVisible).toBe(false)
+      expect(frame.shapeId).toBe("crosshair")
+      expect(
+        frame.activeClicks.some((click) => click.button === "left" && click.startMs === 32),
+      ).toBe(true)
+    })
+
+    it("draws the crosshair icon over an app-drawn pointer when enabled", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([
+          hiddenEvent(0, 100, 100),
+          hiddenEvent(16, 102, 100),
+          hiddenEvent(32, 104, 100),
+        ]),
+      )
+      const frame = engine.evaluate(32, { ...defaultCursorSettings, showOverAppPointer: true })
+
+      expect(frame.visible).toBe(true)
+      expect(frame.iconVisible).toBe(true)
+      expect(frame.shapeId).toBe("crosshair")
+    })
+
+    it("keeps a stationary hidden run without clicks hidden even when the icon setting is on", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([
+          hiddenEvent(0, 100, 100),
+          hiddenEvent(16, 100, 100),
+          hiddenEvent(32, 100, 100),
+        ]),
+      )
+      const frame = engine.evaluate(32, { ...defaultCursorSettings, showOverAppPointer: true })
+
+      expect(frame.visible).toBe(false)
+      expect(frame.iconVisible).toBe(false)
+    })
+
+    it("treats a stationary hidden run with a click edge as app-drawn", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([
+          hiddenEvent(0, 100, 100),
+          hiddenEvent(16, 100, 100, "left-down", true),
+          hiddenEvent(32, 100, 100),
+        ]),
+      )
+      const frame = engine.evaluate(16, defaultCursorSettings)
+
+      expect(frame.visible).toBe(true)
+      expect(frame.iconVisible).toBe(false)
+    })
+
+    it("does not treat a trailing hidden click as app-drawn", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([hiddenEvent(0, 100, 100), hiddenEvent(16, 100, 100, "left-down", true)]),
+      )
+
+      expect(engine.evaluate(16, defaultCursorSettings).visible).toBe(false)
+    })
+
+    it("uses the inclusive four-source-pixel travel threshold", () => {
+      const shortEngine = createCursorEngine(
+        hiddenTelemetry([hiddenEvent(0, 100, 100), hiddenEvent(16, 103.9, 100)]),
+      )
+      const thresholdEngine = createCursorEngine(
+        hiddenTelemetry([hiddenEvent(0, 100, 100), hiddenEvent(16, 104, 100)]),
+      )
+
+      expect(shortEngine.evaluate(16, defaultCursorSettings).visible).toBe(false)
+      expect(thresholdEngine.evaluate(16, defaultCursorSettings).visible).toBe(true)
+    })
+
+    it("does not reveal the stationary hidden prefix before app-drawn evidence", () => {
+      const events: ReturnType<typeof hiddenEvent>[] = []
+      for (let tMs = 0; tMs <= 496; tMs += 16) events.push(hiddenEvent(tMs, 100, 100))
+      events.push(hiddenEvent(512, 104, 100), hiddenEvent(528, 104, 100))
+      const engine = createCursorEngine(hiddenTelemetry(events))
+
+      expect(engine.evaluate(496, defaultCursorSettings).visible).toBe(false)
+      expect(engine.evaluate(512, defaultCursorSettings).visible).toBe(true)
+      expect(engine.evaluate(528, defaultCursorSettings).visible).toBe(true)
+    })
+
+    it("does not count movement that only happened across a telemetry gap", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([
+          hiddenEvent(0, 100, 100),
+          hiddenEvent(16, 100, 100),
+          hiddenEvent(1_000, 110, 100),
+          hiddenEvent(1_016, 110, 100),
+        ]),
+      )
+
+      expect(engine.evaluate(1_016, defaultCursorSettings).visible).toBe(false)
+    })
+
+    it("keeps normal visible events icon-visible with their recorded shape", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([v2Event(0, 100, 100, "none"), v2Event(16, 104, 100, "none")]),
+      )
+      const frame = engine.evaluate(16, defaultCursorSettings)
+
+      expect(frame.visible).toBe(true)
+      expect(frame.iconVisible).toBe(true)
+      expect(frame.shapeId).toBe("arrow")
+    })
+
+    it("hides both cursor visibility semantics when cursor rendering is disabled", () => {
+      const engine = createCursorEngine(
+        hiddenTelemetry([hiddenEvent(0, 100, 100), hiddenEvent(16, 104, 100)]),
+      )
+      const frame = engine.evaluate(16, { ...defaultCursorSettings, enabled: false })
+
+      expect(frame.visible).toBe(false)
+      expect(frame.iconVisible).toBe(false)
+    })
+  })
 })

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  cursorSettingsSchema,
   cursorTelemetryFileSchema,
   defaultCursorSettings,
   recommendedCursorSettings,
@@ -7,11 +8,17 @@ import {
 import { cursorEffectClipSchema } from "./timeline"
 
 describe("cursor contracts", () => {
+  it("parses legacy settings without showOverAppPointer as false", () => {
+    const parsed = cursorSettingsSchema.parse({ enabled: true })
+    expect(parsed.showOverAppPointer).toBe(false)
+  })
+
   it("keeps the custom cursor enabled by default with 1.0px stroke", () => {
     expect(defaultCursorSettings.preset).toBe("recorded-system")
     expect(defaultCursorSettings.hideNativeCursor).toBe(true)
     expect(defaultCursorSettings.shapeMode).toBe("optimized")
     expect(defaultCursorSettings.clickPressAnimation).toBe(true)
+    expect(defaultCursorSettings.showOverAppPointer).toBe(false)
     expect(defaultCursorSettings.strokeWidth).toBe(1.0)
     expect(recommendedCursorSettings.strokeWidth).toBe(1.0)
   })

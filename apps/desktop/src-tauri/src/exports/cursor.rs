@@ -1140,6 +1140,10 @@ impl CursorRenderer {
             }
         }
 
+        if !cursor_frame.icon_visible {
+            return;
+        }
+
         let shape_id = self.resolve_cursor_shape_id(&cursor_frame.shape_id);
         // Apply the idle fade opacity computed by the canonical engine. The
         // cached asset is rendered at full opacity and modulated per-frame.
@@ -1414,32 +1418,41 @@ impl CursorRenderer {
             &screen,
         );
         let effective_cursor_scale = self.cursor_scale_factor * zoom_px_scale;
-        let shape_id = self.resolve_cursor_shape_id(&cursor_frame.shape_id);
-        let geometry = self.cursor_draw_geometry(
-            &shape_id,
-            x,
-            y,
-            effective_cursor_scale * cursor_frame.click_scale,
-        );
-        let mut x0 = geometry.x0 as f64;
-        let mut y0 = geometry.y0 as f64;
-        let mut x1 = x0 + geometry.width as f64;
-        let mut y1 = y0 + geometry.height as f64;
+        // Start inverted so a hidden glyph cannot seed bounds at the pointer;
+        // only geometry that will actually be rasterized may union into them.
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
 
-        // Blurred shutter poses sweep beyond the sharp pose; widen the plate so
-        // the blur trail is never clipped at the tile edge.
-        for pose in self.cursor_motion_poses(
-            output_ms,
-            source_time_ms,
-            &transform,
-            &screen,
-            cursor_frame.click_scale,
-        ) {
-            let ghost = self.cursor_draw_geometry(&shape_id, pose.x, pose.y, pose.scale);
-            x0 = x0.min(ghost.x0 as f64);
-            y0 = y0.min(ghost.y0 as f64);
-            x1 = x1.max(ghost.x0 as f64 + ghost.width as f64);
-            y1 = y1.max(ghost.y0 as f64 + ghost.height as f64);
+        if cursor_frame.icon_visible {
+            let shape_id = self.resolve_cursor_shape_id(&cursor_frame.shape_id);
+            let geometry = self.cursor_draw_geometry(
+                &shape_id,
+                x,
+                y,
+                effective_cursor_scale * cursor_frame.click_scale,
+            );
+            x0 = geometry.x0 as f64;
+            y0 = geometry.y0 as f64;
+            x1 = x0 + geometry.width as f64;
+            y1 = y0 + geometry.height as f64;
+
+            // Blurred shutter poses sweep beyond the sharp pose; widen the plate so
+            // the blur trail is never clipped at the tile edge.
+            for pose in self.cursor_motion_poses(
+                output_ms,
+                source_time_ms,
+                &transform,
+                &screen,
+                cursor_frame.click_scale,
+            ) {
+                let ghost = self.cursor_draw_geometry(&shape_id, pose.x, pose.y, pose.scale);
+                x0 = x0.min(ghost.x0 as f64);
+                y0 = y0.min(ghost.y0 as f64);
+                x1 = x1.max(ghost.x0 as f64 + ghost.width as f64);
+                y1 = y1.max(ghost.y0 as f64 + ghost.height as f64);
+            }
         }
 
         if self.settings.click_feedback != "none" {
@@ -1455,6 +1468,10 @@ impl CursorRenderer {
                 x1 = x1.max(cx + reach);
                 y1 = y1.max(cy + reach);
             }
+        }
+
+        if !x0.is_finite() || !x1.is_finite() {
+            return None;
         }
 
         // Drawing is clipped to the fitted screen and the canvas.
@@ -3235,6 +3252,177 @@ mod tests {
         let mut frame = vec![0; 100 * 100 * 4];
         renderer.render_frame_at(100.0, &mut frame);
         assert!(frame.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0));
+    }
+
+    fn app_drawn_hidden_telemetry(with_click: bool) -> CursorTelemetryFile {
+        let mut data = make_v2_telemetry();
+        data.events = vec![
+            cursor_engine::CursorEvent {
+                t_ms: 0,
+                x: 40.0,
+                y: 50.0,
+                visible: false,
+                shape_id: Some("unknown".into()),
+                ..Default::default()
+            },
+            cursor_engine::CursorEvent {
+                t_ms: 16,
+                x: 42.0,
+                y: 50.0,
+                visible: false,
+                shape_id: Some("unknown".into()),
+                ..Default::default()
+            },
+            cursor_engine::CursorEvent {
+                t_ms: 32,
+                x: 44.0,
+                y: 50.0,
+                visible: false,
+                shape_id: Some("unknown".into()),
+                clicked: with_click,
+                button: with_click.then(|| "left".into()),
+                button_event: Some(if with_click { "left-down" } else { "none" }.into()),
+                buttons: cursor_engine::CursorButtonState {
+                    left: with_click,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        data.event_count = data.events.len() as u64;
+        data.normalize()
+    }
+
+    fn count_pixels(frame: &[u8], mut matches: impl FnMut(&[u8]) -> bool) -> usize {
+        frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| matches(pixel.as_slice()))
+            .count()
+    }
+
+    #[test]
+    fn app_drawn_hidden_pointer_draws_clicks_but_no_glyph_by_default() {
+        let settings = CursorSettings {
+            click_feedback: "ripple".into(),
+            click_color: "#00ff00".into(),
+            fill_color: "#ff0000".into(),
+            shadow_enabled: false,
+            smooth_movement: false,
+            ..Default::default()
+        };
+        let mut renderer = CursorRenderer::new(
+            settings,
+            app_drawn_hidden_telemetry(true),
+            &segments(),
+            &test_canvas(100, 100, 0),
+        )
+        .expect("valid cursor renderer");
+        let mut frame = vec![0; 100 * 100 * 4];
+        renderer.render_frame_at(100.0, &mut frame);
+
+        let ring_pixels = count_pixels(&frame, |pixel| {
+            pixel[3] > 0 && pixel[1] > 60 && pixel[0] < 120
+        });
+        let glyph_fill_pixels = count_pixels(&frame, |pixel| {
+            pixel[3] > 0 && pixel[0] > 120 && pixel[1] < 100
+        });
+        assert!(ring_pixels > 0, "click ring should still render");
+        assert_eq!(
+            glyph_fill_pixels, 0,
+            "the crosshair glyph must stay hidden by default"
+        );
+        assert!(renderer.frame_bounds(100.0).is_some());
+    }
+
+    #[test]
+    fn app_drawn_hidden_pointer_draws_crosshair_glyph_when_enabled() {
+        let settings = CursorSettings {
+            click_feedback: "none".into(),
+            fill_color: "#ff0000".into(),
+            shadow_enabled: false,
+            smooth_movement: false,
+            show_over_app_pointer: true,
+            ..Default::default()
+        };
+        let mut renderer = CursorRenderer::new(
+            settings,
+            app_drawn_hidden_telemetry(true),
+            &segments(),
+            &test_canvas(100, 100, 0),
+        )
+        .expect("valid cursor renderer");
+        let mut frame = vec![0; 100 * 100 * 4];
+        renderer.render_frame_at(100.0, &mut frame);
+
+        let glyph_fill_pixels = count_pixels(&frame, |pixel| {
+            pixel[3] > 0 && pixel[0] > 120 && pixel[1] < 100
+        });
+        assert!(
+            glyph_fill_pixels > 0,
+            "crosshair fill should render when show_over_app_pointer is on"
+        );
+    }
+
+    #[test]
+    fn app_drawn_hidden_pointer_has_no_frame_bounds_without_clicks_or_glyph() {
+        let settings = CursorSettings {
+            click_feedback: "ripple".into(),
+            smooth_movement: false,
+            ..Default::default()
+        };
+        let renderer = CursorRenderer::new(
+            settings,
+            app_drawn_hidden_telemetry(false),
+            &segments(),
+            &test_canvas(100, 100, 0),
+        )
+        .expect("valid cursor renderer");
+
+        assert_eq!(renderer.frame_bounds(100.0), None);
+    }
+
+    #[test]
+    fn app_drawn_hidden_pointer_frame_bounds_contain_click_pixels() {
+        let settings = CursorSettings {
+            click_feedback: "ripple".into(),
+            click_size: 40.0,
+            smooth_movement: false,
+            ..Default::default()
+        };
+        let mut renderer = CursorRenderer::new(
+            settings,
+            app_drawn_hidden_telemetry(true),
+            &segments(),
+            &test_canvas(100, 100, 0),
+        )
+        .expect("valid cursor renderer");
+        let mut frame = vec![0; 100 * 100 * 4];
+        renderer.render_frame_at(100.0, &mut frame);
+        let (bx0, by0, bx1, by1) = renderer.frame_bounds(100.0).expect("active click bounds");
+
+        let mut drawn: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..100u32 {
+            for x in 0..100u32 {
+                let index = ((y * 100 + x) * 4) as usize;
+                if frame[index + 3] == 0 {
+                    continue;
+                }
+                drawn = Some(match drawn {
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    None => (x, y, x, y),
+                });
+            }
+        }
+        let (x0, y0, x1, y1) = drawn.expect("click pixels");
+        assert!(
+            bx0 <= x0 as f64
+                && by0 <= y0 as f64
+                && bx1 >= x1 as f64 + 1.0
+                && by1 >= y1 as f64 + 1.0,
+            "bounds {bx0},{by0}..{bx1},{by1} miss drawn pixels {x0},{y0}..{x1},{y1}"
+        );
     }
 
     #[test]

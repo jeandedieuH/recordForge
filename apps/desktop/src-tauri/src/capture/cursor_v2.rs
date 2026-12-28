@@ -1310,7 +1310,9 @@ impl CursorTrackerV2 {
                             (shape.shape_id, changed)
                         }
                         None => {
-                            if metadata.health == CursorTelemetryHealth::Healthy {
+                            // A hidden cursor legitimately has no shape handle;
+                            // only a visible cursor failing shape capture is unhealthy.
+                            if visible && metadata.health == CursorTelemetryHealth::Healthy {
                                 metadata.health = CursorTelemetryHealth::ShapesUnavailable;
                             }
                             ("default".into(), false)
@@ -1461,7 +1463,11 @@ fn capture_cursor_position() -> (i32, i32, bool) {
         ..Default::default()
     };
 
-    let visible = unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags.0 != 0;
+    // SetCursor(NULL) leaves the visibility flag set on some systems but shows
+    // nothing on screen, so a null handle is hidden too.
+    let visible = unsafe { GetCursorInfo(&mut info) }.is_ok()
+        && info.flags.0 != 0
+        && info.hCursor.0 as usize != 0;
 
     // Cursor position from CURSORINFO is in screen (physical) pixels.
     let x = info.ptScreenPos.x;
